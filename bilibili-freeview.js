@@ -1,49 +1,24 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      6.0.0
+// @version      6.0.1
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
-// @match        https://www.bilibili.com/
-// @match        https://www.bilibili.com/zh-Hans
-// @match        https://www.bilibili.com/zh-Hans/
-// @match        https://bilibili.com/
-// @match        https://bilibili.com/zh-Hans
-// @match        https://bilibili.com/zh-Hans/
-// @match        https://www.bilibili.com/video/*
-// @match        https://www.bilibili.com/zh-Hans/video/*
-// @match        https://bilibili.com/video/*
-// @match        https://bilibili.com/zh-Hans/video/*
-// @match        https://www.bilibili.com/bangumi/play/*
-// @match        https://www.bilibili.com/zh-Hans/bangumi/play/*
-// @match        https://bilibili.com/bangumi/play/*
-// @match        https://bilibili.com/zh-Hans/bangumi/play/*
-// @match        https://www.bilibili.com/list/*
-// @match        https://www.bilibili.com/zh-Hans/list/*
-// @match        https://bilibili.com/list/*
-// @match        https://bilibili.com/zh-Hans/list/*
-// @match        https://www.bilibili.com/festival*
-// @match        https://www.bilibili.com/zh-Hans/festival*
-// @match        https://bilibili.com/festival*
-// @match        https://bilibili.com/zh-Hans/festival*
-// @match        https://www.bilibili.com/opus/*
-// @match        https://www.bilibili.com/zh-Hans/opus/*
-// @match        https://www.bilibili.com/read/cv*
-// @match        https://www.bilibili.com/zh-Hans/read/cv*
-// @match        https://bilibili.com/read/cv*
-// @match        https://bilibili.com/zh-Hans/read/cv*
+// @match        https://www.bilibili.com/*
+// @match        https://bilibili.com/*
 // @match        https://t.bilibili.com/*
 // @match        https://space.bilibili.com/*
 // @match        https://live.bilibili.com/*
 // @match        https://search.bilibili.com/*
-// @match        https://www.bilibili.com/v/*
-// @match        https://www.bilibili.com/anime*
-// @match        https://www.bilibili.com/movie*
-// @match        https://www.bilibili.com/tv*
-// @match        https://www.bilibili.com/documentary*
-// @match        https://www.bilibili.com/variety*
-// @match        https://www.bilibili.com/cheese/*
+// @match        https://passport.bilibili.com/*
+// @match        https://account.bilibili.com/*
+// @match        https://message.bilibili.com/*
+// @match        https://member.bilibili.com/*
+// @match        https://pay.bilibili.com/*
+// @match        https://big.bilibili.com/*
+// @exclude      https://www.bilibili.com/correspond/*
+// @exclude      https://bilibili.com/correspond/*
 // @icon         https://i0.hdslb.com/bfs/static/jinkela/long/images/512.png
 // @grant        unsafeWindow
 // @grant        GM_getValue
@@ -93,12 +68,12 @@
   installSettingsPanel();
 
   const PAGE_RE = {
-    video: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?video\//,
+    video: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?(?:s\/)?video\//,
     bangumi: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?bangumi\/play\//,
     dynamic: /^https:\/\/t\.bilibili\.com\/\d+/,
     opus: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?opus\/\d+/,
     space: /^https:\/\/space\.bilibili\.com\/\d+/,
-    article: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?read\/cv\d+/,
+    article: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?read\/(?:cv\d+|mobile\/\d+)/,
     festival: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?festival(?:\/|\?|$)/,
     list: /^https:\/\/(?:www\.)?bilibili\.com\/(?:zh-Hans\/)?list\//,
     live: /^https:\/\/live\.bilibili\.com\//
@@ -107,7 +82,7 @@
   function isHomePage() {
     const host = location.hostname.toLowerCase();
     if (host !== 'www.bilibili.com' && host !== 'bilibili.com') return false;
-    return /^\/(?:zh-Hans\/?)?$/.test(location.pathname);
+    return /^\/(?:zh-Hans\/?)?(?:index\.html)?$/i.test(location.pathname);
   }
 
   function isPlaybackPage() {
@@ -127,9 +102,12 @@
     'account.bilibili.com',
     'member.bilibili.com',
     'pay.bilibili.com',
-    'big.bilibili.com'
+    'big.bilibili.com',
+    'link.bilibili.com',
+    'show.bilibili.com',
+    'mall.bilibili.com'
   ]);
-  const REAL_AUTH_PATH_PREFIXES = ['/history', '/watchlater', '/favlist', '/medialist', '/account', '/pincenter'];
+  const REAL_AUTH_PATH_PREFIXES = ['/history', '/watchlater', '/favlist', '/medialist/play/watchlater', '/account', '/pincenter', '/correspond'];
 
   function isRealAuthRequiredPage() {
     const host = location.hostname.toLowerCase();
@@ -2505,6 +2483,14 @@
 
     ensureFakeLoginCookie();
     installGuestLogoutRedirect();
+    // 浏览器后退/前进触发 BFCache 恢复时确保模拟登录态不丢失
+    try {
+      window.addEventListener('pageshow', () => {
+        if (!isBilibiliLoggedIn() && shouldEnableGuestSessionSpoof()) {
+          ensureFakeLoginCookie();
+        }
+      });
+    } catch (e) {}
     // 隐藏假 cookie 访问个别鉴权接口时瞬时闪出的「账号未登录」红 toast
     addStyle('.van-message.van-message-error{display:none!important}');
 
@@ -3120,29 +3106,34 @@
 
   /* ========== 1. 主模块安装 ========== */
 
-  suppressAdblockTips();
-  installMiniLoginScriptBlocker();
-  installRcmdLoginGuard();
-  installGuestProtocolLayer();
-  installLiveAreaUnlock();
-  installLiveQualityUnlock();
-  installPlayurlUnlock();
-  installAlwaysQualityGuard();
-  installManualQualityListener();
-  setupDynamicCommentBtnModifier();
-
-  /* ========== 初始化评论模块 ========== */
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initCommentModule);
+  // 真实鉴权页（登录页/历史记录/账号设置等）仅清理残留伪造 DedeUserID 后直接退出，绝不拦截登录弹窗或伪造登录态
+  if (isRealAuthRequiredPage()) {
+    clearFakeLoginCookie();
   } else {
-    initCommentModule();
+    suppressAdblockTips();
+    installMiniLoginScriptBlocker();
+    installRcmdLoginGuard();
+    installGuestProtocolLayer();
+    installLiveAreaUnlock();
+    installLiveQualityUnlock();
+    installPlayurlUnlock();
+    installAlwaysQualityGuard();
+    installManualQualityListener();
+    setupDynamicCommentBtnModifier();
+
+    /* ========== 初始化评论模块 ========== */
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initCommentModule);
+    } else {
+      initCommentModule();
+    }
+
+    // 倍速控制属于通用播放器功能，登录与未登录状态都安装。
+    installPlaybackRateController();
   }
 
-  // 倍速控制属于通用播放器功能，登录与未登录状态都安装。
-  installPlaybackRateController();
-
-  /* ========== 1. 如果已登录直接退出 ========== */
-  if (isBilibiliLoggedIn()) return;
+  /* ========== 1. 如果已登录或处于真实鉴权页直接退出 ========== */
+  if (isBilibiliLoggedIn() || isRealAuthRequiredPage()) return;
 
   /* ========== 2. 阻止登录弹窗 / 自动暂停 ========== */
 
