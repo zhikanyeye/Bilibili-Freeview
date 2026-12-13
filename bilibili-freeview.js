@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.9
+// @version      5.0.0-alpha.10
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -44,7 +44,7 @@
 // @match        https://www.bilibili.com/documentary*
 // @match        https://www.bilibili.com/variety*
 // @match        https://www.bilibili.com/cheese/*
-// @icon         https://www.bilibili.com/zh-Hans/favicon.ico
+// @icon         https://i0.hdslb.com/bfs/static/jinkela/long/images/512.png
 // @grant        unsafeWindow
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -4225,38 +4225,43 @@
     /* ===== 倍速按钮（播放器原生右侧控制栏） ===== */
     addStyle(`
 #bfq-speed-control{position:relative;display:inline-flex;align-items:center;justify-content:center;width:auto!important;min-width:48px;height:22px;line-height:22px;margin:0 6px 0 0;padding:0;flex:0 0 auto;vertical-align:middle}
-#bfq-speed-btn{display:inline-flex;align-items:center;justify-content:center;gap:3px;padding:0 4px;height:22px;line-height:22px;color:#fff;cursor:pointer;font-size:13px;user-select:none;white-space:nowrap;opacity:.9;transition:opacity .2s}
-#bfq-speed-btn:hover{opacity:1}
+#bfq-speed-btn{display:inline-flex;align-items:center;justify-content:center;gap:3px;padding:0 6px;height:22px;line-height:22px;color:#fff;cursor:pointer;font-size:13px;border-radius:11px;user-select:none;white-space:nowrap;opacity:.92;transition:opacity .2s,background .2s}
+#bfq-speed-btn:hover{opacity:1;background:rgba(255,255,255,.14)}
 :fullscreen #bfq-speed-control,:-webkit-full-screen #bfq-speed-control{display:none!important}
-#bfq-speed-btn .bfq-speed-label{font-weight:600;letter-spacing:.5px}
-#bfq-speed-btn .bfq-speed-chev{font-size:10px;opacity:.7;margin-left:2px}
-.bfq-speed-pop{position:absolute;bottom:calc(100% + 8px);right:0;z-index:1001;min-width:220px;padding:8px 0;background:#fff;color:#18191c;text-align:left;line-height:1.4;font-weight:400;text-shadow:none;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.25);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;display:none}
-.bfq-speed-pop.show{display:block}
-.bfq-speed-pop .bfq-row{padding:8px 14px;font-size:14px;color:#18191c;cursor:pointer;display:flex;justify-content:space-between;align-items:center}
-.bfq-speed-pop .bfq-row:hover{background:#f4f5f7}
-.bfq-speed-pop .bfq-row.active{color:#00aeec;font-weight:700}
-.bfq-speed-pop .bfq-row.active::after{content:'✓';color:#00aeec}
-.bfq-speed-pop .bfq-divider{height:1px;background:#eee;margin:4px 0}
-.bfq-speed-pop .bfq-custom{padding:8px 14px}
-.bfq-speed-pop .bfq-custom-label{font-size:12px;line-height:1.4;color:#555;margin-bottom:6px;text-align:left}
+#bfq-speed-btn .bfq-speed-label{font-weight:600;letter-spacing:.3px}
+#bfq-speed-btn .bfq-speed-chev{font-size:10px;opacity:.75;margin-left:1px}
+.bfq-speed-pop{position:absolute;bottom:calc(100% + 10px);right:0;z-index:1001;width:248px;padding:12px;box-sizing:border-box;background:#fff;color:#18191c;text-align:left;line-height:1.4;font-weight:400;text-shadow:none;border:1px solid #edf1f7;border-radius:16px;box-shadow:0 12px 32px rgba(24,25,28,.18),0 2px 8px rgba(0,174,236,.08);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Segoe UI",sans-serif;display:none}
+.bfq-speed-pop.show{display:block;animation:bfqPopIn .18s cubic-bezier(.22,1,.36,1)}
+@keyframes bfqPopIn{from{opacity:0;transform:translateY(6px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
+.bfq-speed-pop .bfq-pop-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;padding:0 2px}
+.bfq-speed-pop .bfq-pop-title{font-size:13px;font-weight:700;color:#18191c;display:flex;align-items:center;gap:5px}
+.bfq-speed-pop .bfq-pop-badge{font-size:11px;font-weight:700;color:#fb7299;background:#fff0f5;padding:2px 8px;border-radius:999px}
+.bfq-speed-pop .bfq-preset-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:8px}
+.bfq-speed-pop .bfq-row{padding:6px 0;font-size:12.5px;font-weight:600;color:#3d4450;background:#f5f7fa;border:1px solid transparent;border-radius:10px;cursor:pointer;display:flex;justify-content:center;align-items:center;transition:all .16s ease}
+.bfq-speed-pop .bfq-row:hover{background:#eaf7fe;color:#00aeec;border-color:#bfeafb}
+.bfq-speed-pop .bfq-row.active{color:#fff;background:linear-gradient(135deg,#00aeec,#26c6ff);border-color:transparent;box-shadow:0 3px 10px rgba(0,174,236,.28)}
+.bfq-speed-pop .bfq-row.bfq-row-custom{width:100%;justify-content:space-between;padding:6px 10px;margin-bottom:8px;box-sizing:border-box;font-size:12px}
+.bfq-speed-pop .bfq-row.bfq-row-custom.active::after{content:'✓';font-weight:700}
+.bfq-speed-pop .bfq-card{background:#f7f9fc;border:1px solid #edf1f7;border-radius:12px;padding:8px 10px;margin-bottom:8px}
+.bfq-speed-pop .bfq-custom-label{font-size:11.5px;line-height:1.4;color:#61666d;margin-bottom:6px;text-align:left;font-weight:500}
 .bfq-speed-pop .bfq-custom-row{display:flex;align-items:center;gap:6px}
-.bfq-speed-pop .bfq-custom-row input{flex:1;min-width:0;width:64px;height:28px;line-height:20px;padding:4px 8px;box-sizing:border-box;border:1px solid #d0d5dd;border-radius:6px;font-size:13px;font-weight:600;color:#18191c!important;background:#fff!important;-webkit-text-fill-color:#18191c!important;caret-color:#18191c!important;text-align:left;outline:none}
-.bfq-speed-pop .bfq-custom-row input:focus{border-color:#00aeec}
-.bfq-speed-pop .bfq-custom-row button{flex-shrink:0;height:28px;line-height:20px;padding:4px 10px;background:#00aeec;color:#fff!important;border:none;border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap}
-.bfq-speed-pop .bfq-custom-row button:hover{background:#0098d1}
-.bfq-speed-pop .bfq-toggle{padding:8px 14px;font-size:12px;color:#666;border-top:1px solid #eee;display:flex;justify-content:space-between;align-items:center;cursor:pointer}
-.bfq-speed-pop .bfq-toggle:hover{background:#f4f5f7}
-.bfq-speed-pop .bfq-toggle .bfq-mini-switch{width:32px;height:18px;background:#ccc;border-radius:9px;position:relative;transition:background .2s}
-.bfq-speed-pop .bfq-toggle .bfq-mini-switch.on{background:#00aeec}
-.bfq-speed-pop .bfq-toggle .bfq-mini-switch::after{content:'';position:absolute;top:2px;left:2px;width:14px;height:14px;background:#fff;border-radius:50%;transition:left .2s}
-.bfq-speed-pop .bfq-toggle .bfq-mini-switch.on::after{left:16px}
+.bfq-speed-pop .bfq-custom-row input{flex:1;min-width:0;width:64px;height:28px;line-height:20px;padding:4px 8px;box-sizing:border-box;border:1px solid #dce2ec;border-radius:8px;font-size:13px;font-weight:600;color:#18191c!important;background:#fff!important;-webkit-text-fill-color:#18191c!important;caret-color:#18191c!important;text-align:left;outline:none;transition:border-color .16s,box-shadow .16s}
+.bfq-speed-pop .bfq-custom-row input:focus{border-color:#00aeec;box-shadow:0 0 0 3px rgba(0,174,236,.14)}
+.bfq-speed-pop .bfq-custom-row button{flex-shrink:0;height:28px;line-height:20px;padding:0 11px;background:linear-gradient(135deg,#00aeec,#23c4ff);color:#fff!important;border:none;border-radius:8px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap;transition:transform .14s,box-shadow .14s}
+.bfq-speed-pop .bfq-custom-row button:hover{transform:translateY(-1px);box-shadow:0 3px 8px rgba(0,174,236,.3)}
+.bfq-speed-pop .bfq-toggle{padding:8px 10px;font-size:12.5px;font-weight:500;color:#3d4450;background:#f7f9fc;border:1px solid #edf1f7;border-radius:12px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;transition:background .16s}
+.bfq-speed-pop .bfq-toggle:hover{background:#eef6fb}
+.bfq-speed-pop .bfq-toggle .bfq-mini-switch{width:36px;height:20px;background:#d2d8e2;border-radius:999px;position:relative;transition:background .22s}
+.bfq-speed-pop .bfq-toggle .bfq-mini-switch.on{background:linear-gradient(135deg,#00aeec,#23c4ff)}
+.bfq-speed-pop .bfq-toggle .bfq-mini-switch::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;background:#fff;border-radius:50%;box-shadow:0 1px 3px rgba(0,0,0,.18);transition:left .22s cubic-bezier(.34,1.56,.64,1)}
+.bfq-speed-pop .bfq-toggle .bfq-mini-switch.on::after{left:18px}
 .bfq-seek-layer{position:absolute;inset:0;z-index:20;pointer-events:none;display:flex;align-items:center;justify-content:space-between;padding:0 18%;opacity:0;visibility:hidden;transition:opacity .18s,visibility .18s}
 .bfq-seek-layer.show{opacity:1;visibility:visible}
-.bfq-seek-btn{pointer-events:auto;width:58px;height:58px;border:0;border-radius:50%;background:rgba(0,0,0,.58);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;cursor:pointer;box-shadow:0 3px 16px rgba(0,0,0,.3);font-family:sans-serif;transition:transform .15s,background .15s}
-.bfq-seek-btn:hover{background:rgba(0,0,0,.75);transform:scale(1.06)}
+.bfq-seek-btn{pointer-events:auto;width:58px;height:58px;border:1px solid rgba(255,255,255,.22);border-radius:50%;background:rgba(24,25,28,.56);backdrop-filter:blur(6px);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.28);font-family:sans-serif;transition:transform .16s cubic-bezier(.34,1.56,.64,1),background .16s}
+.bfq-seek-btn:hover{background:rgba(0,174,236,.82);transform:scale(1.08)}
 .bfq-seek-btn .bfq-seek-icon{font-size:22px;line-height:20px}
 .bfq-seek-btn .bfq-seek-time{font-size:11px;font-weight:700;line-height:14px}
-.bfq-hold-rate-indicator{position:absolute;left:50%;top:16%;z-index:22;transform:translate(-50%,-8px);padding:8px 14px;border-radius:18px;background:rgba(0,0,0,.68);color:#fff;font:600 14px/1.2 sans-serif;pointer-events:none;opacity:0;visibility:hidden;transition:opacity .18s,transform .18s,visibility .18s}
+.bfq-hold-rate-indicator{position:absolute;left:50%;top:14%;z-index:22;transform:translate(-50%,-8px);padding:7px 16px;border-radius:999px;background:rgba(24,25,28,.72);backdrop-filter:blur(6px);border:1px solid rgba(255,255,255,.16);color:#fff;font:600 13px/1.2 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;pointer-events:none;opacity:0;visibility:hidden;transition:opacity .18s,transform .18s,visibility .18s}
 .bfq-hold-rate-indicator.show{opacity:1;visibility:visible;transform:translate(-50%,0)}
 .bfq-seek-btn[data-seek-action="forward"]{-webkit-touch-callout:none;touch-action:none}
     `);
@@ -4326,36 +4331,36 @@
         return `<div class="bfq-row ${active}" data-rate="${s}">${fmtRate(s)}</div>`;
       }).join('');
       popEl.innerHTML = `
-        ${presetRows}
-        <div class="bfq-divider"></div>
-        <div class="bfq-row ${customActive ? 'active' : ''}" data-rate="custom">自定义 ${fmtRate(options.customPlaybackRate)}</div>
-        <div class="bfq-custom">
-          <div class="bfq-custom-label">输入自定义倍速 (0.07-16)</div>
+        <div class="bfq-pop-head">
+          <span class="bfq-pop-title">⚡ 播放控制</span>
+          <span class="bfq-pop-badge">${fmtRate(options.playbackRate)}</span>
+        </div>
+        <div class="bfq-preset-grid">${presetRows}</div>
+        <div class="bfq-row bfq-row-custom ${customActive ? 'active' : ''}" data-rate="custom"><span>自定义倍速</span><span>${fmtRate(options.customPlaybackRate)}</span></div>
+        <div class="bfq-card bfq-custom">
+          <div class="bfq-custom-label">自定义倍速 (0.07 - 16x)</div>
           <div class="bfq-custom-row">
             <input type="number" min="0.07" max="16" step="0.05" value="${options.customPlaybackRate}" />
             <button data-action="apply-rate">应用</button>
           </div>
         </div>
-        <div class="bfq-divider"></div>
-        <div class="bfq-custom bfq-seek-config">
-          <div class="bfq-custom-label">左右跳转秒数 (1-300)</div>
+        <div class="bfq-card bfq-custom bfq-seek-config">
+          <div class="bfq-custom-label">后退 / 前进秒数 (1 - 300s)</div>
           <div class="bfq-custom-row">
             <input data-seek="backward" type="number" min="1" max="300" step="1" value="${options.seekBackwardSeconds}" title="后退秒数" />
             <input data-seek="forward" type="number" min="1" max="300" step="1" value="${options.seekForwardSeconds}" title="前进秒数" />
             <button data-action="apply-seek">应用</button>
           </div>
         </div>
-        <div class="bfq-divider"></div>
-        <div class="bfq-custom bfq-hold-rate-config">
-          <div class="bfq-custom-label">长按前进按钮 2 秒临时倍速 (1-16)</div>
+        <div class="bfq-card bfq-custom bfq-hold-rate-config">
+          <div class="bfq-custom-label">长按前进 2s 临时加速 (1 - 16x)</div>
           <div class="bfq-custom-row">
             <input data-hold-rate type="number" min="1" max="16" step="0.25" value="${options.holdPlaybackRate}" title="临时倍速" />
             <button data-action="apply-hold-rate">应用</button>
           </div>
         </div>
-        <div class="bfq-divider"></div>
         <div class="bfq-toggle" data-toggle="enable">
-          <span>启用倍速强制</span>
+          <span>启用倍速锁定</span>
           <span class="bfq-mini-switch ${options.enablePlaybackRateControl ? 'on' : ''}"></span>
         </div>`;
     };
@@ -4720,20 +4725,35 @@
     };
     GM_registerMenuCommand('🎬 画质设置', openPanel);
     const panelStyle = `
-#qp-panel{position:fixed;inset:0;z-index:999999;display:none;place-items:center;background:rgba(0,0,0,.6);backdrop-filter:blur(2px)}
-#qp-panel .qp-wrapper{width:90%;max-width:420px;padding:20px;background:#fff;color:#18191c;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,.3);display:flex;flex-direction:column;gap:16px;font-size:14px;font-family:sans-serif}
-#qp-panel .qp-title{margin:0 0 8px;font-size:22px;font-weight:600;color:#333;border-bottom:2px solid #00aeec;padding-bottom:8px}
-#qp-panel .qp-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0}
-#qp-panel .qp-label{color:#555;font-weight:500}
-#qp-panel select{padding:6px 10px;border:1px solid #ddd;border-radius:6px;background:#fff;color:#18191c;cursor:pointer;transition:border-color .2s}
-#qp-panel select:hover{border-color:#00aeec}
-.switch{cursor:pointer;display:inline-block;width:44px;height:24px;background:#ccc;border-radius:12px;position:relative;transition:background .3s}
-.switch[data-status='on']{background:#00aeec}
-.switch:after{content:'';position:absolute;top:3px;left:3px;width:18px;height:18px;background:#fff;border-radius:50%;transition:left .3s;box-shadow:0 1px 3px rgba(0,0,0,.2)}
-.switch[data-status='on']:after{left:23px}
-.qp-close-btn{padding:10px;background:#00aeec;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:14px;font-weight:600;transition:background .2s}
-.qp-close-btn:hover{background:#0098d1}
-.qp-section-divider{height:1px;background:#e0e0e0;margin:8px 0}
+#qp-panel{position:fixed;inset:0;z-index:999999;display:none;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;background:rgba(20,24,33,.46);backdrop-filter:blur(6px)}
+#qp-panel .qp-wrapper{width:100%;max-width:416px;max-height:86vh;overflow-y:auto;padding:20px;box-sizing:border-box;background:#fff;color:#18191c;border:1px solid rgba(255,255,255,.8);border-radius:22px;box-shadow:0 20px 50px rgba(15,23,42,.22),0 2px 10px rgba(0,174,236,.08);display:flex;flex-direction:column;gap:12px;font-size:14px;line-height:1.45;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Segoe UI",sans-serif;animation:qpPanelIn .2s cubic-bezier(.22,1,.36,1)}
+@keyframes qpPanelIn{from{opacity:0;transform:translateY(10px) scale(.96)}to{opacity:1;transform:translateY(0) scale(1)}}
+#qp-panel .qp-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:6px}
+#qp-panel .qp-brand{display:flex;align-items:center;gap:10px}
+#qp-panel .qp-brand-icon{width:36px;height:36px;border-radius:12px;background:linear-gradient(135deg,#fff0f5,#e8f7fe);border:1px solid #f5dce6;display:flex;align-items:center;justify-content:center;flex-shrink:0}
+#qp-panel .qp-brand-title{font-size:17px;font-weight:700;color:#18191c;letter-spacing:.2px;display:flex;align-items:center;gap:6px}
+#qp-panel .qp-pill{font-size:11px;font-weight:700;color:#fb7299;background:#fff0f5;padding:2px 8px;border-radius:999px}
+#qp-panel .qp-brand-sub{font-size:12px;color:#9499a0;margin-top:1px}
+#qp-panel .qp-icon-close{width:30px;height:30px;border:none;border-radius:999px;background:#f4f6f9;color:#61666d;font-size:18px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .16s ease}
+#qp-panel .qp-icon-close:hover{background:#ffe9f0;color:#fb7299;transform:rotate(90deg)}
+#qp-panel .qp-group{background:#f7f9fc;border:1px solid #edf1f7;border-radius:16px;padding:10px 14px;display:flex;flex-direction:column;gap:4px}
+#qp-panel .qp-group-title{font-size:12px;font-weight:700;color:#00a1d6;letter-spacing:.4px;margin-bottom:2px;display:flex;align-items:center;gap:5px}
+#qp-panel .qp-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0}
+#qp-panel .qp-row+.qp-row{border-top:1px dashed #e6ebf2}
+#qp-panel .qp-label-wrap{display:flex;flex-direction:column;gap:2px;min-width:0}
+#qp-panel .qp-label{color:#23272f;font-size:13.5px;font-weight:600}
+#qp-panel .qp-desc{color:#8c939d;font-size:11.5px;line-height:1.35}
+#qp-panel select{padding:6px 12px;border:1px solid #dce2ec;border-radius:10px;background:#fff;color:#18191c;font-size:13px;font-weight:600;cursor:pointer;outline:none;transition:border-color .16s,box-shadow .16s}
+#qp-panel select:hover,#qp-panel select:focus{border-color:#00aeec;box-shadow:0 0 0 3px rgba(0,174,236,.14)}
+#qp-panel .switch{cursor:pointer;display:inline-block;flex-shrink:0;width:44px;height:24px;background:#d2d8e2;border-radius:999px;position:relative;transition:background .24s ease}
+#qp-panel .switch[data-status='on']{background:linear-gradient(135deg,#00aeec,#29c7ff);box-shadow:0 2px 8px rgba(0,174,236,.28)}
+#qp-panel .switch:after{content:'';position:absolute;top:3px;left:3px;width:18px;height:18px;background:#fff;border-radius:50%;transition:left .24s cubic-bezier(.34,1.56,.64,1);box-shadow:0 1px 4px rgba(0,0,0,.18)}
+#qp-panel .switch[data-status='on']:after{left:23px}
+#qp-panel .qp-footer{display:flex;flex-direction:column;gap:8px;margin-top:2px}
+#qp-panel .qp-tip{text-align:center;font-size:11.5px;color:#9499a0}
+#qp-panel .qp-close-btn{width:100%;padding:11px 16px;background:linear-gradient(135deg,#00aeec,#26c6ff);color:#fff;border:none;border-radius:12px;cursor:pointer;font-size:14px;font-weight:700;letter-spacing:.3px;box-shadow:0 6px 16px rgba(0,174,236,.28);transition:transform .16s,box-shadow .16s}
+#qp-panel .qp-close-btn:hover{transform:translateY(-1px);box-shadow:0 8px 20px rgba(0,174,236,.36)}
+#qp-panel .qp-close-btn:active{transform:translateY(0)}
 `;
     const addPanelStyle = () => {
       if (document.getElementById('bfq-settings-style')) return;
@@ -4749,43 +4769,88 @@
     panel.id = 'qp-panel';
     panel.innerHTML = `
     <div class="qp-wrapper">
-      <div class="qp-title">🎬 画质设置</div>
-      <div class="qp-row">
-        <span class="qp-label">偏好分辨率</span>
-        <select data-key="preferQuality">
-          <option value="1080" ${options.preferQuality === '1080' ? 'selected' : ''}>1080p 高清</option>
-          <option value="720" ${options.preferQuality === '720' ? 'selected' : ''}>720p 清晰</option>
-          <option value="480" ${options.preferQuality === '480' ? 'selected' : ''}>480p 流畅</option>
-          <option value="360" ${options.preferQuality === '360' ? 'selected' : ''}>360p 省流</option>
-        </select>
+      <div class="qp-head">
+        <div class="qp-brand">
+          <div class="qp-brand-icon" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+              <path d="M7.5 3.8L10 6.5M16.5 3.8L14 6.5" stroke="#fb7299" stroke-width="2" stroke-linecap="round"/>
+              <rect x="3" y="6.5" width="18" height="13.5" rx="4.5" fill="#fff" stroke="#00aeec" stroke-width="2"/>
+              <circle cx="9" cy="12.8" r="1.4" fill="#fb7299"/>
+              <circle cx="15" cy="12.8" r="1.4" fill="#fb7299"/>
+              <path d="M10.2 15.8C10.9 16.5 13.1 16.5 13.8 15.8" stroke="#00aeec" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <div>
+            <div class="qp-brand-title">未登录自由看 <span class="qp-pill">Freeview</span></div>
+            <div class="qp-brand-sub">画质 · 评论 · 直播 · 播放增强</div>
+          </div>
+        </div>
+        <button class="qp-icon-close" type="button" aria-label="关闭">×</button>
       </div>
-      <div class="qp-row">
-        <span class="qp-label">切换时暂停播放</span>
-        <span class="switch" data-key="isWaitUntilHighQualityLoaded" data-status="${options.isWaitUntilHighQualityLoaded ? 'on' : 'off'}"></span>
+
+      <div class="qp-group">
+        <div class="qp-group-title">✨ 画质与播放</div>
+        <div class="qp-row">
+          <div class="qp-label-wrap">
+            <span class="qp-label">偏好分辨率</span>
+            <span class="qp-desc">自动适配视频实际最高清晰度</span>
+          </div>
+          <select data-key="preferQuality">
+            <option value="1080" ${options.preferQuality === '1080' ? 'selected' : ''}>1080p 高清</option>
+            <option value="720" ${options.preferQuality === '720' ? 'selected' : ''}>720p 清晰</option>
+            <option value="480" ${options.preferQuality === '480' ? 'selected' : ''}>480p 流畅</option>
+            <option value="360" ${options.preferQuality === '360' ? 'selected' : ''}>360p 省流</option>
+          </select>
+        </div>
+        <div class="qp-row">
+          <div class="qp-label-wrap">
+            <span class="qp-label">切换时暂停播放</span>
+            <span class="qp-desc">切档期间暂停，完成后自动继续</span>
+          </div>
+          <span class="switch" data-key="isWaitUntilHighQualityLoaded" data-status="${options.isWaitUntilHighQualityLoaded ? 'on' : 'off'}"></span>
+        </div>
       </div>
-      <div class="qp-section-divider"></div>
-      <div class="qp-title">💬 评论设置</div>
-      <div class="qp-row">
-        <span class="qp-label">解锁全部评论（保持官方样式）</span>
-        <span class="switch" data-key="enableCommentUnlock" data-status="${options.enableCommentUnlock ? 'on' : 'off'}"></span>
+
+      <div class="qp-group">
+        <div class="qp-group-title">💬 评论区</div>
+        <div class="qp-row">
+          <div class="qp-label-wrap">
+            <span class="qp-label">解锁全部评论</span>
+            <span class="qp-desc">默认保持 B 站官方原生样式</span>
+          </div>
+          <span class="switch" data-key="enableCommentUnlock" data-status="${options.enableCommentUnlock ? 'on' : 'off'}"></span>
+        </div>
+        <div class="qp-row">
+          <div class="qp-label-wrap">
+            <span class="qp-label">分页加载评论</span>
+            <span class="qp-desc">开启后切换为带页码跳转的分页视图</span>
+          </div>
+          <span class="switch" data-key="enableReplyPagination" data-status="${options.enableReplyPagination ? 'on' : 'off'}"></span>
+        </div>
       </div>
-      <div class="qp-row">
-        <span class="qp-label">分页加载评论（切换为分页视图）</span>
-        <span class="switch" data-key="enableReplyPagination" data-status="${options.enableReplyPagination ? 'on' : 'off'}"></span>
+
+      <div class="qp-group">
+        <div class="qp-group-title">📺 直播与解锁模式</div>
+        <div class="qp-row">
+          <div class="qp-label-wrap">
+            <span class="qp-label">直播分区连续加载</span>
+            <span class="qp-desc">未登录浏览直播分区时自动兜底翻页</span>
+          </div>
+          <span class="switch" data-key="enableLiveAreaUnlock" data-status="${options.enableLiveAreaUnlock ? 'on' : 'off'}"></span>
+        </div>
+        <div class="qp-row">
+          <div class="qp-label-wrap">
+            <span class="qp-label">协议级解锁</span>
+            <span class="qp-desc">关闭后切换为客户端无限试用模式</span>
+          </div>
+          <span class="switch" data-key="enableProtocolUnlock" data-status="${options.enableProtocolUnlock ? 'on' : 'off'}"></span>
+        </div>
       </div>
-      <div class="qp-section-divider"></div>
-      <div class="qp-title">📺 直播设置</div>
-      <div class="qp-row">
-        <span class="qp-label">直播分区连续加载</span>
-        <span class="switch" data-key="enableLiveAreaUnlock" data-status="${options.enableLiveAreaUnlock ? 'on' : 'off'}"></span>
+
+      <div class="qp-footer">
+        <div class="qp-tip">修改自动保存 · 切换核心模式后刷新页面生效</div>
+        <button class="qp-close-btn" type="button">完成设置</button>
       </div>
-      <div class="qp-section-divider"></div>
-      <div class="qp-title">🛡️ 解锁模式</div>
-      <div class="qp-row">
-        <span class="qp-label">协议级解锁（关闭后使用无限试用）</span>
-        <span class="switch" data-key="enableProtocolUnlock" data-status="${options.enableProtocolUnlock ? 'on' : 'off'}"></span>
-      </div>
-      <button class="qp-close-btn" type="button">✓ 保存并关闭</button>
     </div>`;
 
     // 等待 body 加载完成再添加面板
@@ -4809,10 +4874,10 @@
       if (!others) return;
 
       settingsEntry = document.createElement('div');
-      settingsEntry.textContent = '🎬 脚本设置 >';
-      settingsEntry.style.cssText = 'cursor:pointer;height:20px;line-height:20px;padding:4px 8px;transition:background .2s';
-      settingsEntry.onmouseenter = () => { settingsEntry.style.background = 'rgba(0,174,236,0.1)'; };
-      settingsEntry.onmouseleave = () => { settingsEntry.style.background = ''; };
+      settingsEntry.textContent = '✨ 脚本设置 ›';
+      settingsEntry.style.cssText = 'cursor:pointer;height:24px;line-height:24px;padding:0 8px;margin-top:4px;border-radius:6px;transition:background .18s,color .18s';
+      settingsEntry.onmouseenter = () => { settingsEntry.style.background = 'rgba(0,174,236,0.16)'; settingsEntry.style.color = '#00aeec'; };
+      settingsEntry.onmouseleave = () => { settingsEntry.style.background = ''; settingsEntry.style.color = ''; };
       settingsEntry.onclick = openPanel;
       others.appendChild(settingsEntry);
     };
@@ -4840,7 +4905,9 @@
     }
 
     /* 事件绑定：即时存储 */
-    panel.querySelector('.qp-close-btn').addEventListener('click', () => { panel.style.display = 'none'; });
+    const closePanel = () => { panel.style.display = 'none'; };
+    panel.querySelector('.qp-close-btn')?.addEventListener('click', closePanel);
+    panel.querySelector('.qp-icon-close')?.addEventListener('click', closePanel);
     panel.querySelectorAll('[data-key]').forEach(el => {
       if (el.tagName === 'SELECT') {
         el.onchange = e => {
