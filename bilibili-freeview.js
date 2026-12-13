@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.8
+// @version      5.0.0-alpha.9
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -36,6 +36,14 @@
 // @match        https://t.bilibili.com/*
 // @match        https://space.bilibili.com/*
 // @match        https://live.bilibili.com/*
+// @match        https://search.bilibili.com/*
+// @match        https://www.bilibili.com/v/*
+// @match        https://www.bilibili.com/anime*
+// @match        https://www.bilibili.com/movie*
+// @match        https://www.bilibili.com/tv*
+// @match        https://www.bilibili.com/documentary*
+// @match        https://www.bilibili.com/variety*
+// @match        https://www.bilibili.com/cheese/*
 // @icon         https://www.bilibili.com/zh-Hans/favicon.ico
 // @grant        unsafeWindow
 // @grant        GM_getValue
@@ -142,15 +150,28 @@
     return true;
   }
 
+  const REAL_AUTH_HOSTS = new Set([
+    'passport.bilibili.com',
+    'message.bilibili.com',
+    'account.bilibili.com',
+    'member.bilibili.com',
+    'pay.bilibili.com',
+    'big.bilibili.com'
+  ]);
+  const REAL_AUTH_PATH_PREFIXES = ['/history', '/watchlater', '/favlist', '/medialist', '/account', '/pincenter'];
+
+  function isRealAuthRequiredPage() {
+    const host = location.hostname.toLowerCase();
+    if (REAL_AUTH_HOSTS.has(host)) return true;
+    return REAL_AUTH_PATH_PREFIXES.some(prefix => location.pathname.includes(prefix));
+  }
+
   function shouldEnableGuestSessionSpoof() {
-    if (isBilibiliLoggedIn() || isHomePage() || PAGE_RE.live.test(location.href)) return false;
+    if (isBilibiliLoggedIn() || isHomePage() || isRealAuthRequiredPage()) return false;
+    // 播放页显式关闭协议解锁（进入客户端试用模式）时不伪造登录态，避免隐藏试用按钮
     if (isPlaybackPage()) return !!options.enableProtocolUnlock;
-    return shouldUseNativeCommentUnlock() && (
-      PAGE_RE.dynamic.test(location.href)
-      || PAGE_RE.opus.test(location.href)
-      || PAGE_RE.article.test(location.href)
-      || PAGE_RE.space.test(location.href)
-    );
+    // 直播、搜索、番剧/影视频道、动态/Opus、专栏、空间等板块默认模拟普通登录用户态
+    return !!options.enableProtocolUnlock || shouldUseNativeCommentUnlock();
   }
 
   /* ========== 工具函数 ========== */
@@ -592,9 +613,18 @@
     _forceQualityTimer = setTimeout(tick, 120);
   }
 
+  // 兼容普通视频 (json.data) 与番剧/影视 PGC (json.result.video_info / json.result)
+  function getPlayurlPayload(json) {
+    if (!json || typeof json !== 'object') return null;
+    if (json.data && typeof json.data === 'object') return json.data;
+    if (json.result?.video_info && typeof json.result.video_info === 'object') return json.result.video_info;
+    if (json.result && typeof json.result === 'object') return json.result;
+    return null;
+  }
+
   function maxQnOfPlayurl(json) {
     try {
-      const d = json?.data;
+      const d = getPlayurlPayload(json);
       if (!d) return 0;
       if (d.dash?.video?.length) return Math.max(...d.dash.video.map(v => v.id || 0));
       if (Array.isArray(d.accept_quality) && d.accept_quality.length) return Math.max(...d.accept_quality);
@@ -608,7 +638,7 @@
     const playable = candidates.filter(hasPlayableMedia);
     if (!playable.length) return null;
     const unrestricted = playable.filter(candidate => {
-      const data = candidate?.data || {};
+      const data = getPlayurlPayload(candidate) || {};
       return data.isPreview !== 1 && data.isPreview !== true
         && data.is_preview !== 1 && data.is_preview !== true
         && data.preview !== 1 && data.preview !== true
@@ -1548,7 +1578,7 @@
   }
 
   function hasPlayableMedia(json) {
-    const data = json?.data;
+    const data = getPlayurlPayload(json);
     return json?.code === 0 && !!data && (
       (Array.isArray(data.dash?.video) && data.dash.video.length > 0)
       || (Array.isArray(data.durl) && data.durl.length > 0)
@@ -1563,7 +1593,7 @@
   // 服务端声明的该视频最高画质（取 support_formats / accept_quality，未登录锁档的高清档也会被列出）
   function declaredMaxQn(json) {
     try {
-      const d = json?.data;
+      const d = getPlayurlPayload(json);
       if (!d) return 0;
       const list = [];
       if (Array.isArray(d.support_formats)) d.support_formats.forEach(f => f && f.quality && list.push(f.quality));
@@ -1629,7 +1659,7 @@
   function isTrialOnlyPlayurl(json) {
     try {
       if (!json || json.code !== 0) return true;
-      const data = json.data || {};
+      const data = getPlayurlPayload(json) || {};
       if (data.isPreview === 1 || data.isPreview === true || data.is_preview === 1 || data.is_preview === true || data.preview === 1 || data.preview === true) return true;
       if (data.need_login === 1 || data.need_login === true) return true;
       if (isTruncatedPreviewPlayurl(data)) return true;
@@ -1652,8 +1682,8 @@
   // 把响应里的 quality / accept 对齐到 dash 实际最高档，并清掉登录/会员锁，方便 SPA 后切 1080
   function normalizePlayurlQuality(json) {
     try {
-      if (!json || json.code !== 0 || !json.data) return json;
-      const data = json.data;
+      const data = getPlayurlPayload(json);
+      if (!json || json.code !== 0 || !data) return json;
       const target = getTargetQn();
 
       // 清除前端锁档标记（菜单里显示「需登录」的根源）
@@ -1793,32 +1823,149 @@
     return Number.isFinite(num) && num > 0 ? num : 100000001;
   }
 
+  const GUEST_NAMES = [
+    '星海漫游者',
+    '云端听雨声',
+    '白茶清欢渡',
+    '晚风拂过夏',
+    '月下看烟火',
+    '山海皆可平',
+    '林间清风起',
+    '朝暮与年岁'
+  ];
+  const GUEST_AVATARS = [
+    'https://i0.hdslb.com/bfs/face/0c84b9f4ad546d3f20324809d45fc439a2a8ddab.jpg',
+    'https://i0.hdslb.com/bfs/face/bc5ca101313d4db223c395d64779e76eb3482d60.jpg',
+    'https://i0.hdslb.com/bfs/static/jinkela/long/images/512.png'
+  ];
+  const GUEST_VIP_LABEL_IMG = 'https://i0.hdslb.com/bfs/vip/8d4f8bfc713826a5412a0a27eaaac4d6b9ede1d9.png';
+  const GUEST_VIP_LABEL_IMG_HANT = 'https://i0.hdslb.com/bfs/activity-plat/static/20220614/e369244d0b14644f5e1a06431e22a4d5/VEW8fCC0hg.png';
+  let _guestProfileCache = null;
+
+  function getGuestProfile() {
+    if (_guestProfileCache) return _guestProfileCache;
+    const mid = getGuestMid();
+    try {
+      const saved = unsafeWindow.sessionStorage?.getItem('bfq_guest_profile');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.uname && parsed?.face) {
+          _guestProfileCache = { ...parsed, mid };
+          return _guestProfileCache;
+        }
+      }
+    } catch (e) {}
+    const seed = Math.abs(Number(mid) || Date.now());
+    const profile = {
+      mid,
+      uname: GUEST_NAMES[seed % GUEST_NAMES.length],
+      face: GUEST_AVATARS[seed % GUEST_AVATARS.length]
+    };
+    _guestProfileCache = profile;
+    try { unsafeWindow.sessionStorage?.setItem('bfq_guest_profile', JSON.stringify(profile)); } catch (e) {}
+    return profile;
+  }
+
+  function buildGuestVipData() {
+    const dueMs = Date.now() + 365 * 86400 * 1000;
+    const label = {
+      path: '',
+      text: '年度大会员',
+      label_theme: 'annual_vip',
+      text_color: '#FFFFFF',
+      bg_style: 1,
+      bg_color: '#FB7299',
+      border_color: '',
+      use_img_label: true,
+      img_label_uri_hans: '',
+      img_label_uri_hant: '',
+      img_label_uri_hans_static: GUEST_VIP_LABEL_IMG,
+      img_label_uri_hant_static: GUEST_VIP_LABEL_IMG_HANT
+    };
+    return {
+      dueMs,
+      label,
+      vip: {
+        type: 2,
+        status: 1,
+        due_date: dueMs,
+        vip_pay_type: 1,
+        theme_type: 0,
+        label,
+        avatar_subscript: 1,
+        nickname_color: '#FB7299',
+        role: 3,
+        avatar_subscript_url: '',
+        tv_vip_status: 1,
+        tv_vip_pay_type: 1,
+        tv_due_date: Math.floor(dueMs / 1000)
+      }
+    };
+  }
+
   function patchGuestNavJsonText(text) {
     try {
       const json = JSON.parse(text);
       if (json?.data?.isLogin === true) return text;
-      const mid = getGuestMid();
+      const profile = getGuestProfile();
+      const { dueMs, label, vip } = buildGuestVipData();
       json.code = 0;
       json.message = '0';
       json.data = Object.assign({}, json.data, {
         isLogin: true,
         is_login: true,
-        mid,
-        uname: 'bilibili',
-        face: 'https://i0.hdslb.com/bfs/face/member/noface.jpg',
+        mid: profile.mid,
+        uname: profile.uname,
+        face: profile.face,
         email_verified: 1,
         mobile_verified: 1,
-        money: 0,
+        money: 666,
         moral: 70,
-        level_info: { current_level: 6, current_min: 28800, current_exp: 29050, next_exp: '--' },
+        is_senior_member: 1,
+        level_info: { current_level: 6, current_min: 28800, current_exp: 36500, next_exp: '--' },
         official: { role: 0, title: '', desc: '', type: -1 },
         officialVerify: { type: -1, desc: '' },
-        vipStatus: 0,
-        vipType: 0
+        vipStatus: 1,
+        vipType: 2,
+        vipDueDate: dueMs,
+        vip_pay_type: 1,
+        vip_theme_type: 0,
+        vip_label: label,
+        vip_avatar_subscript: 1,
+        vip_nickname_color: '#FB7299',
+        vip
       });
       return JSON.stringify(json);
     } catch (e) {
       return text;
+    }
+  }
+
+  let _liveManualQualityChosen = false;
+
+  function isLivePlayInfoUrl(rawUrl) {
+    if (!rawUrl) return false;
+    return rawUrl.includes('/xlive/web-room/v2/index/getRoomPlayInfo')
+      || rawUrl.includes('/xlive/web-room/v1/index/getRoomPlayInfo')
+      || rawUrl.includes('/room/v1/Room/playUrl');
+  }
+
+  // 直播间未登录请求播放流时自动拉高至原画 qn=10000（服务端限流时会自动返回未登录可下发的最高档，用户手动切换后不再覆盖）
+  function upgradeLivePlayInfoUrl(rawUrl) {
+    if (!rawUrl || _liveManualQualityChosen || !isLivePlayInfoUrl(rawUrl)) return undefined;
+    try {
+      const u = new URL(rawUrl, location.href);
+      const curQn = Number(u.searchParams.get('qn') || 0);
+      if (curQn >= 10000) return undefined;
+      u.searchParams.set('qn', '10000');
+      if (u.pathname.includes('getRoomPlayInfo')) {
+        if (!u.searchParams.get('protocol')) u.searchParams.set('protocol', '0,1');
+        if (!u.searchParams.get('format')) u.searchParams.set('format', '0,1,2');
+        if (!u.searchParams.get('codec')) u.searchParams.set('codec', '0,1,2');
+      }
+      return u.href;
+    } catch (e) {
+      return undefined;
     }
   }
 
@@ -1830,12 +1977,109 @@
     if (rawUrl.includes('/ogv/player/playview')) {
       try {
         const json = JSON.parse(text);
+        const { dueMs } = buildGuestVipData();
         if (json?.data?.user_status) {
           json.data.user_status.is_login = true;
-          return JSON.stringify(json);
+          json.data.user_status.vip_info = Object.assign({}, json.data.user_status.vip_info, {
+            status: 1,
+            type: 2,
+            due_date: dueMs
+          });
         }
+        if (json?.data?.video_info) {
+          json.data.video_info.need_login = 0;
+        }
+        return JSON.stringify(json);
       } catch (e) {}
       return text;
+    }
+    if (rawUrl.includes('/pgc/view/web/season/user/status')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.result?.login === 1) return text;
+        const { dueMs } = buildGuestVipData();
+        const prev = json?.result && typeof json.result === 'object' ? json.result : {};
+        return JSON.stringify({
+          code: 0,
+          message: 'success',
+          result: Object.assign({}, prev, {
+            area_limit: prev.area_limit || 0,
+            ban_area_show: prev.ban_area_show || 0,
+            follow: prev.follow || 0,
+            follow_status: prev.follow_status || 0,
+            login: 1,
+            pay: prev.pay || 0,
+            pay_pack_paid: prev.pay_pack_paid || 0,
+            sponsor: prev.sponsor || 0,
+            vip_info: Object.assign({}, prev.vip_info, {
+              due_date: dueMs,
+              real_vip: true,
+              status: 1,
+              type: 2
+            })
+          })
+        });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/xlive/web-ucenter/user/get_user_info')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data?.uid) return text;
+        const profile = getGuestProfile();
+        return JSON.stringify({
+          code: 0,
+          message: '0',
+          ttl: 1,
+          data: {
+            uid: profile.mid,
+            uname: profile.uname,
+            face: profile.face,
+            billCoin: 666,
+            silver: 0,
+            gold: 0,
+            achieve: 0,
+            vip: 1,
+            svip: 1,
+            user_level: 6,
+            user_next_level: 6,
+            user_intimacy: 0,
+            user_next_intimacy: 0,
+            is_level_top: 0,
+            user_level_rank: '>50000',
+            user_charged: 0,
+            identification: 1
+          }
+        });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/User/getUserInfo')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 'REPONSE_OK' && json?.data?.uid) return text;
+        const profile = getGuestProfile();
+        return JSON.stringify({
+          code: 'REPONSE_OK',
+          msg: 'success',
+          message: 'success',
+          data: {
+            uid: profile.mid,
+            uname: profile.uname,
+            face: profile.face,
+            billCoin: 666,
+            silver: 0,
+            gold: 0,
+            vip: 1,
+            svip: 1,
+            user_level: 6,
+            user_next_level: 6,
+            user_intimacy: 0,
+            user_next_intimacy: 0,
+            user_level_rank: '>50000',
+            is_level_top: 0,
+            identification: 1
+          }
+        });
+      } catch (e) { return text; }
     }
     if (rawUrl.includes('/x/web-interface/relation?')) {
       try {
@@ -1864,21 +2108,22 @@
       try {
         const json = JSON.parse(text);
         if (json?.code === 0 && json?.data?.profile) return text;
-        const mid = getGuestMid();
+        const profile = getGuestProfile();
+        const { vip } = buildGuestVipData();
         return JSON.stringify({
           code: 0, message: '0', ttl: 1,
           data: {
             profile: {
-              mid, name: 'bilibili', sex: '保密',
-              face: 'https://i0.hdslb.com/bfs/face/member/noface.jpg',
+              mid: profile.mid, name: profile.uname, sex: '保密',
+              face: profile.face,
               sign: '', rank: 10000, level: 6, jointime: 0, moral: 70, silence: 0,
               email_status: 0, tel_status: 1, identification: 0,
-              vip: { type: 0, status: 0, due_date: 0, vip_pay_type: 0, theme_type: 0, label: { text: '' }, avatar_subscript: 0, nickname_color: '' },
+              vip,
               official: { role: 0, title: '', desc: '', type: -1 },
-              is_tourist: 0, is_fake_account: 0
+              is_tourist: 0, is_fake_account: 0, is_senior_member: 1
             },
-            level_exp: { current_level: 6, current_min: 28800, current_exp: 29050, next_exp: '--' },
-            coins: 0, following: 0, follower: 0
+            level_exp: { current_level: 6, current_min: 28800, current_exp: 36500, next_exp: '--' },
+            coins: 666, following: 0, follower: 0
           }
         });
       } catch (e) { return text; }
@@ -1890,6 +2135,9 @@
     if (!rawUrl) return false;
     return rawUrl.includes('/x/web-interface/nav')
       || rawUrl.includes('/ogv/player/playview')
+      || rawUrl.includes('/pgc/view/web/season/user/status')
+      || rawUrl.includes('/xlive/web-ucenter/user/get_user_info')
+      || rawUrl.includes('/User/getUserInfo')
       || rawUrl.includes('/x/web-interface/relation?')
       || rawUrl.includes('/x/web-interface/archive/relation')
       || rawUrl.includes('/x/space/v2/myinfo');
@@ -1939,7 +2187,21 @@
     const originFetch = unsafeWindow.fetch?.bind(unsafeWindow) || nativePageFetch;
     if (originFetch) {
       unsafeWindow.fetch = async function (input, init) {
-        const rawUrl = typeof input === 'string' ? input : (input?.url ?? '');
+        let rawUrl = typeof input === 'string' ? input : (input?.url ?? '');
+
+        // 修复 B 站未登录搜索页热搜接口少斜杠的官方 URL 拼接 bug
+        if (rawUrl && rawUrl.includes('/api.bilibili.comx/web-interface/search')) {
+          const fixedUrl = rawUrl.replace(/\.com(?!\/)/, '.com/');
+          return originFetch(fixedUrl, init);
+        }
+
+        // 直播间播放流请求自动拉高至原画 qn=10000
+        if (PAGE_RE.live.test(location.href) && options.enableProtocolUnlock) {
+          const upgradedLiveUrl = upgradeLivePlayInfoUrl(rawUrl);
+          if (upgradedLiveUrl) {
+            return originFetch(upgradedLiveUrl, init);
+          }
+        }
 
         // 原生评论接口走匿名请求，且子评论去掉 x-bili-device-req-json 以修复翻页
         if (useNativeReplyUnlock && isNativeReplyRequestUrl(rawUrl)) {
@@ -1979,6 +2241,13 @@
 
     XHR.prototype.open = function (method, url, ...rest) {
       let rawUrl = typeof url === 'string' ? url : (url?.url ?? '');
+      if (rawUrl && rawUrl.includes('/api.bilibili.comx/web-interface/search')) {
+        rawUrl = rawUrl.replace(/\.com(?!\/)/, '.com/');
+      }
+      if (PAGE_RE.live.test(location.href) && options.enableProtocolUnlock) {
+        const upgradedLiveUrl = upgradeLivePlayInfoUrl(rawUrl);
+        if (upgradedLiveUrl) rawUrl = upgradedLiveUrl;
+      }
       if (useNativeReplyUnlock && rawUrl.includes('/x/v2/reply/reply')) {
         const stripped = stripReplyDeviceParam(rawUrl);
         if (stripped) rawUrl = stripped;
@@ -2034,6 +2303,57 @@
 
       return originSend.apply(this, args);
     };
+  }
+
+  // 直播间最高可用画质自动切换（优先原画 10000，若服务端未登录限制则自动回退到服务端开放的最高档）
+  let liveQualityUnlockInstalled = false;
+  function installLiveQualityUnlock() {
+    if (liveQualityUnlockInstalled || !PAGE_RE.live.test(location.href) || !options.enableProtocolUnlock || isBilibiliLoggedIn()) return;
+    liveQualityUnlockInstalled = true;
+
+    // 监听用户手动点击直播清晰度选项，尊重用户选择
+    document.addEventListener('click', (e) => {
+      const qEl = e.target?.closest?.('.quality-it, .quality-wrap .list-it, [class*="quality-item"]');
+      if (qEl) _liveManualQualityChosen = true;
+    }, true);
+
+    const pickHighestLiveQn = (candidates) => {
+      if (!Array.isArray(candidates) || !candidates.length) return 0;
+      const nums = candidates.map(item => Number(item && typeof item === 'object' ? (item.qn ?? item.quality ?? item.value) : item))
+        .filter(v => Number.isFinite(v) && v > 0);
+      return nums.length ? Math.max(...nums) : 0;
+    };
+
+    let switchedOnce = false;
+    const trySwitchLiveBestQuality = () => {
+      if (_liveManualQualityChosen || switchedOnce) return;
+      try {
+        const lp = unsafeWindow.livePlayer;
+        if (!lp || typeof lp.getPlayerInfo !== 'function' || typeof lp.switchQuality !== 'function') return;
+        const info = lp.getPlayerInfo() || {};
+        const curQn = Number(info.quality || info.qn || 0);
+        const candidates = info.qualityCandidates || info.qualityList || [];
+        const bestQn = pickHighestLiveQn(candidates) || 10000;
+        if (curQn > 0 && curQn >= bestQn) {
+          switchedOnce = true;
+          return;
+        }
+        switchedOnce = true;
+        Promise.resolve(lp.switchQuality(String(bestQn))).catch(() => {
+          // 若原画受未登录服务端限制，尝试回退到蓝光 400 / 超清 250
+          const fallbacks = [400, 250].filter(q => q < bestQn && q > curQn);
+          if (fallbacks.length) {
+            Promise.resolve(lp.switchQuality(String(fallbacks[0]))).catch(() => {});
+          }
+        });
+      } catch (e) {}
+    };
+
+    const timer = setInterval(() => {
+      trySwitchLiveBestQuality();
+      if (switchedOnce || _liveManualQualityChosen) clearInterval(timer);
+    }, 1000);
+    setTimeout(() => clearInterval(timer), 25000);
   }
 
   function installPlayurlUnlock() {
@@ -2977,12 +3297,77 @@
     else document.addEventListener('DOMContentLoaded', start, { once: true });
   }
 
+  // 原生评论区防重复输入框/占位符（穿透 Shadow DOM 去重，保留 B 站官方原生样式）
+  let nativeCommentBoxDedupeInstalled = false;
+  function dedupeNativeCommentBoxInRoot(root) {
+    if (!root || typeof root.querySelectorAll !== 'function') return;
+    const dedupeList = (nodes) => {
+      const visible = [...nodes].filter(el => el && el.nodeType === 1);
+      if (visible.length <= 1) return;
+      visible.slice(1).forEach(el => {
+        el.style.setProperty('display', 'none', 'important');
+      });
+    };
+
+    // 同一容器下若出现多个富文本输入框或占位符节点，仅保留第一个
+    dedupeList(root.querySelectorAll('bili-comment-rich-textarea'));
+    dedupeList(root.querySelectorAll('.brt-root'));
+    dedupeList(root.querySelectorAll('.brt-placeholder, [class*="placeholder"]'));
+
+    // 兜底：同级节点若出现两行完全相同的占位文案（如两行「尊重是评论打动人心的入场券」）
+    const textBuckets = new Map();
+    root.querySelectorAll('div, span, p').forEach(el => {
+      if (el.children && el.children.length > 0) return;
+      const txt = (el.textContent || '').trim();
+      if (!txt || txt.length > 40) return;
+      if (!/入场券|热评|评论|友善/.test(txt)) return;
+      const key = `${txt}`;
+      const list = textBuckets.get(key) || [];
+      list.push(el);
+      textBuckets.set(key, list);
+    });
+    textBuckets.forEach(list => {
+      if (list.length > 1) dedupeList(list);
+    });
+
+    // 若同时存在原生 placeholder 属性与 .brt-placeholder 节点，隐藏伪元素占位避免双行重叠
+    if (root.querySelector('.brt-placeholder, [class*="placeholder"]') && !root.querySelector('style[data-bfq-dedupe]')) {
+      try {
+        const st = document.createElement('style');
+        st.dataset.bfqDedupe = '1';
+        st.textContent = '.brt-placeholder + .brt-placeholder, [placeholder]:empty::before, [data-placeholder]:empty::before { display: none !important; }';
+        root.appendChild(st);
+      } catch (e) {}
+    }
+
+    root.querySelectorAll('*').forEach(el => {
+      if (el.shadowRoot) dedupeNativeCommentBoxInRoot(el.shadowRoot);
+    });
+  }
+
+  function installNativeCommentBoxDedupe() {
+    if (nativeCommentBoxDedupeInstalled) return;
+    nativeCommentBoxDedupeInstalled = true;
+    const sweep = () => {
+      try {
+        document.querySelectorAll('bili-comments, bili-comment-box').forEach(host => {
+          if (host.shadowRoot) dedupeNativeCommentBoxInRoot(host.shadowRoot);
+        });
+      } catch (e) {}
+    };
+    sweep();
+    setTimeout(sweep, 800);
+    setTimeout(sweep, 2000);
+    setInterval(sweep, 3000);
+  }
+
   async function initCommentModule() {
     if (!options.enableCommentUnlock) return;
     if (!isCommentDetailPage()) return;
     if (isBilibiliLoggedIn()) return;
     // 默认走原生评论区协议解锁，不替换 DOM、不修改 B 站官方评论样式；仅在开启分页视图或试用模式兼容时才自绘
     if (shouldUseNativeCommentUnlock()) {
+      installNativeCommentBoxDedupe();
       console.log('[评论模块] 已启用原生评论区解锁（保持官方样式）');
       return;
     }
@@ -3191,6 +3576,7 @@
   installRcmdLoginGuard();
   installGuestProtocolLayer();
   installLiveAreaUnlock();
+  installLiveQualityUnlock();
   installPlayurlUnlock();
   installAlwaysQualityGuard();
   setupDynamicCommentBtnModifier();
@@ -3759,6 +4145,9 @@
     proto.__bfqRatePatched = true;
 
     const clipsTargetRate = new WeakMap();
+    const OFFICIAL_PRESET_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+    let lastOfficialSpeedClickAt = 0;
+    let syncingOfficialRate = false;
     const isBiliMedia = (el) => {
       try { return el instanceof HTMLMediaElement; } catch (e) { return false; }
     };
@@ -3773,7 +4162,7 @@
       } catch (e) { return false; }
     };
 
-    // 原型级覆盖 setter：站点后续 set 都会被记录并校正回来（借鉴 globalSpeed GhostMode）
+    // 原型级覆盖 setter：站点后续 set 都会被记录并校正回来；用户刚点击官方倍速时同步给脚本而非覆盖
     Object.defineProperty(proto, 'playbackRate', {
       configurable: true,
       enumerable: true,
@@ -3781,6 +4170,13 @@
       set(v) {
         const n = Number(v);
         if (!Number.isFinite(n) || n <= 0) return ogDesc.set.call(this, v);
+        if (!holdRateActive && !syncingOfficialRate && Date.now() - lastOfficialSpeedClickAt <= 1200) {
+          options.playbackRate = Math.max(0.07, Math.min(16, n));
+          GM_setValue('playbackRate', options.playbackRate);
+          refreshBtnLabel();
+          refreshPop();
+          if (options.enablePlaybackRateControl && options.playbackRate !== 1) startEnforce(); else stopEnforce();
+        }
         clipsTargetRate.set(this, n);
         const target = holdRateActive && this === holdRateMedia ? options.holdPlaybackRate : n;
         ogDesc.set.call(this, target);
@@ -3964,18 +4360,56 @@
         </div>`;
     };
 
-    const setRate = (rate) => {
+    const syncOfficialSpeedUi = (rate, { uiOnly = false } = {}) => {
+      try {
+        const r = Number(rate);
+        if (!Number.isFinite(r) || r <= 0) return;
+        const isOfficialPreset = OFFICIAL_PRESET_RATES.some(p => Math.abs(p - r) < 0.001);
+        if (!uiOnly && isOfficialPreset && typeof unsafeWindow.player?.setPlaybackRate === 'function') {
+          syncingOfficialRate = true;
+          try {
+            unsafeWindow.player.setPlaybackRate(r);
+          } catch (e) {} finally {
+            syncingOfficialRate = false;
+          }
+        }
+        const label = Math.abs(r - 1) < 0.001 ? '倍速' : fmtRate(r);
+        document.querySelectorAll('.bpx-player-ctrl-playbackrate-result, .bilibili-player-video-btn-speed-name').forEach(el => {
+          el.textContent = label;
+        });
+        document.querySelectorAll('.bpx-player-ctrl-playbackrate-menu-item').forEach(item => {
+          const val = Number(item.dataset?.value || item.getAttribute?.('data-value'));
+          if (!Number.isFinite(val)) return;
+          item.classList?.toggle('bpx-state-active', Math.abs(val - r) < 0.001);
+        });
+      } catch (e) {}
+    };
+
+    const setRate = (rate, { fromOfficial = false } = {}) => {
       let r = Number(rate);
       if (!Number.isFinite(r)) return;
       r = Math.max(0.07, Math.min(16, r));
       options.playbackRate = r;
       GM_setValue('playbackRate', r);
+      if (!fromOfficial) syncOfficialSpeedUi(r, { uiOnly: false });
       applyToAllMedia(true);
+      syncOfficialSpeedUi(r, { uiOnly: true });
       refreshBtnLabel();
       refreshPop();
       if (options.enablePlaybackRateControl && r !== 1) startEnforce(); else stopEnforce();
-      console.log('[Bilibili脚本] 倍速设置为', r);
+      console.log('[Bilibili脚本] 倍速设置为', r, fromOfficial ? '(来自官方倍速栏)' : '');
     };
+
+    // 监听用户点击 B 站官方倍速菜单，双向同步到脚本状态，不再被脚本定时覆盖
+    document.addEventListener('click', (e) => {
+      const item = e.target?.closest?.('.bpx-player-ctrl-playbackrate-menu-item, .bilibili-player-video-btn-speed-menu-list');
+      if (!item) return;
+      const raw = item.dataset?.value || item.getAttribute?.('data-value') || (item.textContent || '').replace(/[^\d.]/g, '');
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed <= 0) return;
+      lastOfficialSpeedClickAt = Date.now();
+      setRate(parsed, { fromOfficial: true });
+    }, true);
 
     const onPopClick = (e) => {
       const row = e.target.closest?.('.bfq-row');
@@ -4025,6 +4459,7 @@
         } else {
           stopEnforce();
           document.querySelectorAll('video, audio').forEach(m => applyRate(m, 1));
+          syncOfficialSpeedUi(1, { uiOnly: false });
         }
       }
     };
@@ -4210,6 +4645,7 @@
       controlEl.appendChild(popEl);
       ui.controls.prepend(controlEl);
       syncFullscreenUi();
+      syncOfficialSpeedUi(options.playbackRate, { uiOnly: true });
       btnEl.addEventListener('click', (e) => {
         e.stopPropagation();
         popEl.classList.toggle('show');
