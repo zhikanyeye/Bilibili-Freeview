@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.12
+// @version      6.0.0
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -79,7 +79,6 @@
     preferQuality: GM_getValue('preferQuality', '1080'),
     isWaitUntilHighQualityLoaded: GM_getValue('isWaitUntilHighQualityLoaded', false),
     enableCommentUnlock: GM_getValue('enableCommentUnlock', true),
-    enableReplyPagination: GM_getValue('enableReplyPagination', false),
     enableLiveAreaUnlock: GM_getValue('enableLiveAreaUnlock', true),
     enableProtocolUnlock: GM_getValue('enableProtocolUnlock', true),  // false 时切换为客户端无限试用模式
     playbackRate: Number(GM_getValue('playbackRate', 1)) || 1,
@@ -119,8 +118,7 @@
   }
 
   function shouldUseNativeCommentUnlock() {
-    if (!options.enableCommentUnlock || options.enableReplyPagination) return false;
-    return true;
+    return !!options.enableCommentUnlock;
   }
 
   const REAL_AUTH_HOSTS = new Set([
@@ -1094,34 +1092,7 @@
     setInterval(bindMediaQualityHook, 1000);
   }
 
-  // 获取视频AID
-  function getVideoOid() {
-    try {
-      const initialState = unsafeWindow.__INITIAL_STATE__;
-      if (initialState?.aid) return initialState.aid;
-      if (initialState?.videoData?.aid) return initialState.videoData.aid;
-    } catch (e) {}
-    
-    const aidElement = document.querySelector('[data-aid]');
-    if (aidElement) return aidElement.dataset.aid;
-    
-    return null;
-  }
-
-  /* ========== 评论模块 ========== */
-  let commentOid, commentType, commentCreatorID;
-  let commentCurrentSortType = 2;
-  let commentIsLoading = false;
-  let commentIsEnd = false;
-  let commentNextOffset = '';
-  let commentPageOffsets = [''];
-  let commentCurrentPage = 0;
-  let commentTotalCount = 0;
-  let commentGeneration = 0;
-  let commentAbortController = null;
-  const COMMENT_SORT = { LATEST: 0, HOT: 2 };
-  const COMMENT_PAGE_SIZE = 20;
-
+  /* ========== WBI 签名与内置 MD5 ========== */
   let _wbiMixinKey = null;
   let _wbiMixinKeyTs = 0;
   let _wbiMixinKeyPromise = null;
@@ -1269,136 +1240,8 @@
     return [a, b, c, d].map(value => Array.from({ length: 4 }, (_, i) => ((value >>> (i * 8)) & 255).toString(16).padStart(2, '0')).join('')).join('');
   }
 
-  function b2a(bvid) {
-    const XOR_CODE = 23442827791579n;
-    const MASK_CODE = 2251799813685247n;
-    const BASE = 58n;
-    const ALPHABET = 'FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf'.split('');
-    const DIGIT_MAP = [0,1,2,9,7,5,6,4,8,3,10,11];
-    const BV_LEN = 12;
-    let r = 0n;
-    for (let i = 3; i < BV_LEN; i++) {
-      r = r * BASE + BigInt(ALPHABET.indexOf(bvid[DIGIT_MAP[i]]));
-    }
-    return `${r & MASK_CODE ^ XOR_CODE}`;
-  }
-
-  function isVideoCommentPage() {
-    return isPlaybackPage();
-  }
-
   function isCommentDetailPage() {
-    return isVideoCommentPage() || PAGE_RE.dynamic.test(location.href) || PAGE_RE.opus.test(location.href) || PAGE_RE.article.test(location.href);
-  }
-
-  function getDynamicIdFromLocation() {
-    const match = location.pathname.match(/(?:\/opus\/|^\/)(\d+)/);
-    return match ? match[1] : '';
-  }
-
-  function getArticleIdFromLocation() {
-    const match = location.pathname.match(/\/read\/cv(\d+)/i);
-    return match ? match[1] : '';
-  }
-
-  const dynamicTargetCache = new Map();
-
-  function getDynamicTargetFromPageState() {
-    const state = unsafeWindow.__INITIAL_STATE__ || {};
-    const basics = [state.detail?.basic, state.detail?.item?.basic, state.opus?.basic, state.opus?.item?.basic, state.item?.basic];
-    for (const basic of basics) {
-      const oid = basic?.comment_id_str || basic?.comment_id;
-      const type = Number(basic?.comment_type);
-      if (oid && Number.isInteger(type) && type > 0) return { oid: String(oid), type, creator: basic.uid || 0 };
-    }
-    return null;
-  }
-
-  async function getDynamicCommentTarget(dynamicId) {
-    if (!dynamicId) return null;
-    const isOpusPage = PAGE_RE.opus.test(location.href);
-    const cacheKey = `${isOpusPage ? 'opus' : 'dynamic'}:${dynamicId}`;
-    const cached = dynamicTargetCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      if (cached.error) throw cached.error;
-      return cached.target;
-    }
-    const fromState = getDynamicTargetFromPageState();
-    if (fromState) {
-      dynamicTargetCache.set(cacheKey, { target: fromState, expiresAt: Date.now() + 30000 });
-      return fromState;
-    }
-    const detailPaths = isOpusPage ? ['opus/detail', 'detail'] : ['detail'];
-    let lastError = null;
-    for (const path of detailPaths) {
-      try {
-        const params = new URLSearchParams({ id: String(dynamicId) });
-        if (path === 'opus/detail') {
-          params.set('timezone_offset', String(new Date().getTimezoneOffset()));
-          params.set('features', 'onlyfansVote,onlyfansAssetsV2,decorationCard,htmlNewStyle,ugcDelete,editable,opusPrivateVisible,tribeeEdit,avatarAutoTheme,avatarTypeOpus');
-        }
-        const res = await nativePageFetch(`https://api.bilibili.com/x/polymer/web-dynamic/v1/${path}?${params}`, { credentials: 'include' });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = await res.json();
-        if (json.code !== 0) throw new Error(`${json.code} ${json.message || ''}`);
-        const item = json.data?.item || json.data?.opus?.item || json.data?.opus;
-        const basic = item?.basic || {};
-        const oid = basic.comment_id_str || basic.comment_id;
-        const type = Number(basic.comment_type);
-        if (!oid || !Number.isInteger(type) || type <= 0) throw new Error('详情响应缺少有效的 comment_id_str/comment_type');
-        const authorModule = Array.isArray(item?.modules)
-          ? item.modules.find(module => module?.module_type === 'MODULE_TYPE_AUTHOR')?.module_author
-          : item?.modules?.module_author;
-        const target = { oid: String(oid), type, creator: basic.uid || authorModule?.mid || authorModule?.uid || 0 };
-        dynamicTargetCache.set(cacheKey, { target, expiresAt: Date.now() + 30000 });
-        return target;
-      } catch (error) {
-        lastError = error;
-      }
-    }
-    dynamicTargetCache.set(cacheKey, { error: lastError, expiresAt: Date.now() + 8000 });
-    throw lastError || new Error('无法读取动态评论目标');
-  }
-
-  function getVideoCommentTarget() {
-    const state = unsafeWindow.__INITIAL_STATE__;
-    let oid = String(state?.aid || state?.videoData?.aid || '');
-    if (!oid || oid === 'undefined') {
-      const bvMatch = location.pathname.match(/BV[\w]+/i);
-      if (bvMatch) oid = b2a(bvMatch[0]);
-    }
-    return oid ? {
-      oid,
-      type: 1,
-      creator: state?.upData?.mid || state?.videoData?.owner?.mid || 0
-    } : null;
-  }
-
-  function getArticleCommentTarget() {
-    const state = unsafeWindow.__INITIAL_STATE__ || {};
-    const oid = String(
-      state?.readInfo?.id ||
-      state?.readInfo?.cvid ||
-      state?.readInfo?.cid ||
-      state?.detail?.id ||
-      state?.articleInfo?.id ||
-      getArticleIdFromLocation()
-    );
-    const creator = state?.readInfo?.mid || state?.readInfo?.author?.mid || state?.articleInfo?.author?.mid || 0;
-    return oid && oid !== 'undefined' ? { oid, type: 12, creator } : null;
-  }
-
-  async function resolveCommentTarget() {
-    try {
-      if (isVideoCommentPage()) return getVideoCommentTarget();
-      if (PAGE_RE.article.test(location.href)) return getArticleCommentTarget();
-      if (PAGE_RE.dynamic.test(location.href) || PAGE_RE.opus.test(location.href)) {
-        return await getDynamicCommentTarget(getDynamicIdFromLocation());
-      }
-    } catch(e) {
-      console.error('[评论模块] 获取评论目标失败:', e);
-    }
-    return null;
+    return isPlaybackPage() || PAGE_RE.dynamic.test(location.href) || PAGE_RE.opus.test(location.href) || PAGE_RE.article.test(location.href);
   }
 
   function setupDynamicCommentBtnModifier() {
@@ -2591,12 +2434,28 @@
         });
       } catch (e) { return text; }
     }
+    if (!options.enableProtocolUnlock && isPlayerV2Url(rawUrl)) {
+      try {
+        const json = JSON.parse(text);
+        if (!json?.data) return text;
+        const data = json.data;
+        // 试用模式下保留 login_mid=0 让播放器正常触发「试看30秒」，同时解除字幕登录标记
+        if (data.need_login_subtitle != null) data.need_login_subtitle = false;
+        if (!data.level_info) data.level_info = {};
+        if (!data.level_info.current_level || data.level_info.current_level < 1) {
+          data.level_info.current_level = 6;
+        }
+        if ('answer_status' in data && data.answer_status === 0) data.answer_status = 1;
+        return JSON.stringify(json);
+      } catch (e) { return text; }
+    }
     return text;
   }
 
   function isGuestResponseRewriteUrl(rawUrl) {
     if (!rawUrl) return false;
     return rawUrl.includes('/x/web-interface/nav')
+      || (!options.enableProtocolUnlock && isPlayerV2Url(rawUrl))
       || rawUrl.includes('/x/msgfeed/unread')
       || rawUrl.includes('/x/web-interface/history/cursor')
       || rawUrl.includes('/x/v3/fav/folder/created/list-all')
@@ -3187,623 +3046,6 @@
     });
   }
 
-  function commentFormatTime(ts) {
-    const d = new Date(ts * 1000);
-    const now = new Date();
-    const diff = (now - d) / 1000;
-    if (diff < 60) return '刚刚';
-    if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
-    if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
-    if (diff < 86400 * 30) return `${Math.floor(diff / 86400)}天前`;
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-  }
-
-  function escapeHtml(str) {
-    return String(str || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  }
-
-  function sanitizeId(value) {
-    const s = String(value ?? '').trim();
-    return /^\d{1,20}$/.test(s) ? s : '0';
-  }
-
-  function sanitizeLevel(value) {
-    const n = Number(value);
-    if (!Number.isFinite(n) || n < 0) return 0;
-    return Math.min(6, Math.floor(n));
-  }
-
-  function sanitizeImageUrl(url) {
-    try {
-      const u = new URL(String(url || ''), location.href);
-      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
-      const host = u.hostname.toLowerCase();
-      if (
-        host === 'i0.hdslb.com' || host === 'i1.hdslb.com' || host === 'i2.hdslb.com' ||
-        host.endsWith('.hdslb.com') || host === 'biliimg.com' || host.endsWith('.biliimg.com') ||
-        host.endsWith('.bilibili.com') || host.endsWith('.bilivideo.com')
-      ) {
-      // B站图片尺寸后缀会返回压缩图；移除后缀可使用评论原图。
-      u.pathname = u.pathname.replace(/@[^/]*$/, '');
-      return u.href;
-      }
-      return '';
-    } catch (e) {
-      return '';
-    }
-  }
-
-  function getReplyPictures(reply) {
-    const content = reply?.content || {};
-    const candidates = content.pictures || content.images || content.image || reply?.pictures || [];
-    const list = Array.isArray(candidates) ? [...candidates] : [candidates];
-    if (Array.isArray(content.rich_text_nodes)) {
-      content.rich_text_nodes.forEach(node => {
-        const nodeType = String(node?.type || node?.node_type || '').toLowerCase();
-        if (Array.isArray(node?.pics)) list.push(...node.pics);
-        else if (nodeType.includes('picture') || nodeType.includes('image') || node?.img_src || node?.img_url) list.push(node);
-      });
-    }
-    return list.map((picture) => {
-      const url = sanitizeImageUrl(typeof picture === 'string' ? picture :
-        (picture?.img_src || picture?.origin_url || picture?.url || picture?.src || picture?.img_url));
-      if (!url) return null;
-      const width = Math.max(0, Number(picture?.img_width || picture?.width) || 0);
-      const height = Math.max(0, Number(picture?.img_height || picture?.height) || 0);
-      return { url, width, height };
-    }).filter(Boolean).filter((picture, index, all) =>
-      all.findIndex(candidate => candidate.url === picture.url) === index
-    );
-  }
-
-  function renderReplyPictures(reply) {
-    const pictures = getReplyPictures(reply).map(({ url, width, height }) => {
-      const ratio = width && height ? ` aspect-ratio:${width}/${height};` : '';
-      return `<a class="reply-image-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer"><img class="reply-image" src="${escapeHtml(url)}" alt="评论图片" loading="lazy"${ratio ? ` style="${ratio}"` : ''} /></a>`;
-    }).join('');
-    return pictures ? `<div class="reply-images">${pictures}</div>` : '';
-  }
-
-  function sanitizeBilibiliLink(url) {
-    try {
-      const parsed = new URL(String(url || ''), location.href);
-      const host = parsed.hostname.toLowerCase();
-      if (parsed.protocol !== 'https:' || !(host === 'bilibili.com' || host.endsWith('.bilibili.com'))) return '';
-      return parsed.href;
-    } catch (e) {
-      return '';
-    }
-  }
-
-  function renderReplyVote(reply) {
-    const content = reply?.content || {};
-    const voteNode = Array.isArray(content.rich_text_nodes)
-      ? content.rich_text_nodes.find(node => String(node?.type || node?.node_type || '').toLowerCase().includes('vote'))
-      : null;
-    const rawVote = content.vote || reply?.vote || voteNode?.vote || {};
-    const voteUrl = rawVote.url || rawVote.pc_url || '';
-    const urlVoteId = (() => {
-      try {
-        const parsed = new URL(voteUrl, location.href);
-        return parsed.searchParams.get('vote_id') || parsed.searchParams.get('id') || parsed.pathname.match(/(?:vote|poll)[/=_-](\d+)/i)?.[1];
-      } catch (e) { return ''; }
-    })();
-    const rawId = rawVote.vote_id || rawVote.id || content.vote_id || reply?.vote_id || voteNode?.vote_id || voteNode?.rid || urlVoteId ||
-      String(content.message || '').match(/\{vote:(\d+)\}/i)?.[1];
-    const voteId = sanitizeId(rawId);
-    if (voteId === '0' && !rawVote.title && !voteUrl) return '';
-    const title = rawVote.title || rawVote.subject || rawVote.name || '';
-    const options = rawVote.options || rawVote.choices || [];
-    const optionText = (Array.isArray(options) ? options : []).map(option =>
-      `<li>${escapeHtml(typeof option === 'string' ? option : option?.opt_desc || option?.desc || option?.title || option?.name || '')}</li>`
-    ).filter(item => !item.includes('<li></li>')).join('');
-    const safeVoteUrl = sanitizeBilibiliLink(voteUrl || rawVote.pc_url || '');
-    const voteTitle = escapeHtml(title || (voteId === '0' ? '投票' : `投票 #${voteId}`));
-    const titleHtml = safeVoteUrl
-      ? `<a class="reply-vote-title" href="${escapeHtml(safeVoteUrl)}" target="_blank" rel="noopener noreferrer">${voteTitle}</a>`
-      : `<strong class="reply-vote-title">${voteTitle}</strong>`;
-    const desc = rawVote.desc || rawVote.description || '';
-    const optionContent = optionText
-      ? `<ul class="reply-vote-options">${optionText}</ul>`
-      : (safeVoteUrl ? '<span class="reply-vote-desc">前往 B 站查看投票选项</span>' : '');
-    return `<div class="reply-vote-card" role="note"><span class="reply-vote-icon" aria-hidden="true">▤</span>${titleHtml}${desc ? `<span class="reply-vote-desc">${escapeHtml(desc)}</span>` : ''}${optionContent}</div>`;
-  }
-
-  function renderReplyContent(reply) {
-    const content = reply.content || {};
-    const richText = Array.isArray(content.rich_text_nodes)
-      ? content.rich_text_nodes.map(node => {
-          const kind = String(node?.type || node?.node_type || '').toLowerCase();
-          const emote = node?.emote || node?.emoji;
-          const emoteUrl = sanitizeImageUrl(emote?.icon_url || emote?.url || node?.url);
-          if ((kind.includes('emote') || kind.includes('emoji')) && emoteUrl) {
-            const sizeClass = Number(emote?.size) === 1 ? ' small' : '';
-            return `<img class="reply-emote${sizeClass}" src="${escapeHtml(emoteUrl)}" alt="${escapeHtml(node.text || node.orig_text || '')}" loading="lazy" />`;
-          }
-          if (kind.includes('_at') && node.rid) {
-            const mid = sanitizeId(node.rid);
-            if (mid !== '0') return `<a class="reply-mention" href="https://space.bilibili.com/${mid}" target="_blank" rel="noopener noreferrer">${escapeHtml(node.text || node.orig_text || '')}</a>`;
-          }
-          const nodeLink = sanitizeBilibiliLink(node?.jump_url);
-          if (nodeLink) return `<a class="reply-inline-link" href="${escapeHtml(nodeLink)}" target="_blank" rel="noopener noreferrer">${escapeHtml(node.text || node.orig_text || '')}</a>`;
-          return escapeHtml(node.text || node.orig_text || node.name || '');
-        }).join('')
-      : '';
-    let text = content.message ? escapeHtml(content.message) : richText;
-    if (content.emote) {
-      Object.entries(content.emote).sort(([a], [b]) => b.length - a.length).forEach(([key, emote]) => {
-        const esc = escapeHtml(key);
-        const imgUrl = sanitizeImageUrl(emote?.url);
-        if (!imgUrl) return;
-        const size = Number(emote?.meta?.size) === 1 ? ' small' : '';
-        text = text.replace(
-          new RegExp(esc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'),
-          `<img class="reply-emote${size}" src="${escapeHtml(imgUrl)}" alt="${esc}" loading="lazy" />`
-        );
-      });
-    }
-    const extraLinks = [];
-    if (content.jump_url) {
-      Object.entries(content.jump_url).sort(([a], [b]) => b.length - a.length).forEach(([rawText, link]) => {
-        const label = escapeHtml(rawText);
-        const href = sanitizeBilibiliLink(link?.pc_url || link?.url || rawText);
-        if (!href) return;
-        const anchor = `<a class="reply-inline-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link?.title || rawText)}</a>`;
-        if (text.includes(label)) {
-          text = text.replace(new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'), anchor);
-        } else {
-          extraLinks.push(anchor);
-        }
-      });
-    }
-    if (content.at_name_to_mid) {
-      Object.entries(content.at_name_to_mid).sort(([a], [b]) => b.length - a.length).forEach(([mention, uid]) => {
-        const mid = sanitizeId(uid);
-        if (mid === '0') return;
-        const label = escapeHtml(mention);
-        text = text.replace(new RegExp(label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'),
-          `<a class="reply-mention" href="https://space.bilibili.com/${mid}" target="_blank" rel="noopener noreferrer">${label}</a>`);
-      });
-    }
-    text = text.replace(/\{vote:\d+\}/gi, '');
-    const hasStructuredMentions = !!content.at_name_to_mid || (Array.isArray(content.rich_text_nodes) &&
-      content.rich_text_nodes.some(node => String(node?.type || node?.node_type || '').toLowerCase().includes('_at')));
-    if (!hasStructuredMentions) {
-      text = text.replace(/@([^\s,，：:@\n]+)/g, '<a class="reply-mention" href="javascript:void(0)">@$1</a>');
-    }
-    return `${text}${extraLinks.length ? `<div class="reply-inline-links">${extraLinks.join(' ')}</div>` : ''}${renderReplyPictures(reply)}${renderReplyVote(reply)}`;
-  }
-
-  function appendCommentItem(replyData, isTop) {
-    const list = document.getElementById('bili-comment-list');
-    if (!list) return;
-
-    const mid = sanitizeId(replyData.mid);
-    const rpid = sanitizeId(replyData.rpid);
-    const avatar = sanitizeImageUrl(replyData.member?.avatar) || 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
-    const isUp = Number(mid) === Number(commentCreatorID);
-    const level = sanitizeLevel(replyData.member?.level_info?.current_level);
-    const upBadge = isUp ? '<span class="reply-up-badge">UP主</span>' : '';
-    const subReplies = (replyData.replies || []).slice(0, 3);
-    const subCount = Number(replyData.rcount) || 0;
-
-    let subHtml = '';
-    if (subReplies.length > 0) {
-      const subItems = subReplies.map(sub => {
-        const sMid = sanitizeId(sub.mid);
-        const sAvatar = sanitizeImageUrl(sub.member?.avatar) || avatar;
-        const sUp = Number(sMid) === Number(commentCreatorID);
-        return `<div class="sub-reply-item">
-          <a class="sub-reply-avatar" href="https://space.bilibili.com/${sMid}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(sAvatar)}" alt="" loading="lazy" /></a>
-          <div class="sub-reply-main">
-            <a class="sub-reply-username" href="https://space.bilibili.com/${sMid}" target="_blank" rel="noopener noreferrer">${escapeHtml(sub.member?.uname || '')}</a>${sUp ? '<span class="reply-up-badge reply-up-badge-sm">UP主</span>' : ''}：<span class="sub-reply-text">${renderReplyContent(sub)}</span>
-            <span class="sub-reply-time">${commentFormatTime(sub.ctime)}</span>
-          </div>
-        </div>`;
-      }).join('');
-      const moreBtn = subCount > 3
-        ? `<div class="sub-reply-more" data-rpid="${rpid}" data-count="${subCount}">共 ${subCount} 条回复，点击查看全部 &gt;</div>`
-        : '';
-      subHtml = `<div class="sub-reply-list">${subItems}${moreBtn}</div>`;
-    }
-
-    const wrapper = document.createElement('div');
-    wrapper.innerHTML = `<div class="reply-item${isTop ? ' reply-top' : ''}" data-rpid="${rpid}">
-      <a class="reply-avatar" href="https://space.bilibili.com/${mid}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(avatar)}" alt="" loading="lazy" /></a>
-      <div class="reply-main">
-        <div class="reply-header">
-          <a class="reply-username" href="https://space.bilibili.com/${mid}" target="_blank" rel="noopener noreferrer">${escapeHtml(replyData.member?.uname || '')}</a>${upBadge}<span class="reply-level lv-${level}">Lv.${level}</span>
-        </div>
-        <div class="reply-text">${renderReplyContent(replyData)}</div>
-        <div class="reply-footer">
-          <span class="reply-time">${commentFormatTime(replyData.ctime)}</span>
-          <span class="reply-likes"><span class="reply-like-icon" aria-hidden="true">♥</span> ${escapeHtml(String(replyData.like || 0))}</span>
-        </div>
-        ${subHtml}
-      </div>
-    </div>`;
-
-    const item = wrapper.firstElementChild;
-    const moreEl = item.querySelector('.sub-reply-more');
-    if (moreEl) {
-      moreEl.addEventListener('click', () => {
-        loadSubReplies(rpid, item.querySelector('.sub-reply-list'), parseInt(moreEl.dataset.count, 10) || 0, 1);
-      });
-    }
-    list.appendChild(item);
-  }
-
-  async function loadSubReplies(rootReplyID, container, totalCount, pageNum) {
-    if (!container) return;
-    const safeRoot = sanitizeId(rootReplyID);
-    const safeOid = sanitizeId(commentOid);
-    const safeType = sanitizeId(commentType);
-    const loadEl = document.createElement('div');
-    loadEl.className = 'sub-reply-loading';
-    loadEl.textContent = '加载中...';
-    container.appendChild(loadEl);
-    try {
-      const res = await nativePageFetch(
-        `https://api.bilibili.com/x/v2/reply/reply?oid=${safeOid}&root=${safeRoot}&pn=${pageNum}&ps=10&type=${safeType}`,
-        { credentials: 'omit' }
-      );
-      const data = await res.json();
-      loadEl.remove();
-      if (data.code === 0 && data.data?.replies) {
-        if (pageNum === 1) container.innerHTML = '';
-        data.data.replies.forEach(sub => {
-          const sMid = sanitizeId(sub.mid);
-          const sAvatar = sanitizeImageUrl(sub.member?.avatar) || 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
-          const sUp = Number(sMid) === Number(commentCreatorID);
-          const el = document.createElement('div');
-          el.className = 'sub-reply-item';
-          el.innerHTML = `
-            <a class="sub-reply-avatar" href="https://space.bilibili.com/${sMid}" target="_blank" rel="noopener noreferrer"><img src="${escapeHtml(sAvatar)}" alt="" loading="lazy" /></a>
-            <div class="sub-reply-main">
-              <a class="sub-reply-username" href="https://space.bilibili.com/${sMid}" target="_blank" rel="noopener noreferrer">${escapeHtml(sub.member?.uname || '')}</a>${sUp ? '<span class="reply-up-badge reply-up-badge-sm">UP主</span>' : ''}：<span class="sub-reply-text">${renderReplyContent(sub)}</span>
-              <span class="sub-reply-time">${commentFormatTime(sub.ctime)}</span>
-            </div>`;
-          container.appendChild(el);
-        });
-        const loaded = pageNum * 10;
-        if (loaded < totalCount) {
-          const nextBtn = document.createElement('div');
-          nextBtn.className = 'sub-reply-more';
-          nextBtn.textContent = `继续加载（还有 ${totalCount - loaded} 条）`;
-          nextBtn.addEventListener('click', () => { nextBtn.remove(); loadSubReplies(safeRoot, container, totalCount, pageNum + 1); });
-          container.appendChild(nextBtn);
-        }
-      }
-    } catch(e) {
-      loadEl.remove();
-      console.error('[评论模块] 子评论加载失败:', e);
-    }
-  }
-
-  async function getCommentPaginationData(offset, signal) {
-    const mode = commentCurrentSortType === COMMENT_SORT.HOT ? 3 : 2;
-    const paginationStr = JSON.stringify({ offset: offset || '' });
-    const wts = Math.floor(Date.now() / 1000);
-    const qs = await getWbiQueryString({ oid: commentOid, type: commentType, mode, ps: COMMENT_PAGE_SIZE, pagination_str: paginationStr, wts });
-    const res = await nativePageFetch(`https://api.bilibili.com/x/v2/reply/wbi/main?${qs}`, { credentials: 'omit', signal });
-    return res.json();
-  }
-
-  async function loadCommentPage(offset, appendToList) {
-    if (commentIsLoading) return;
-    const generation = commentGeneration;
-    const requestOid = commentOid;
-    commentAbortController?.abort();
-    commentAbortController = new AbortController();
-    commentIsLoading = true;
-    const loader = document.getElementById('bili-comment-loader');
-    if (loader) loader.style.display = 'block';
-    try {
-      const data = await getCommentPaginationData(offset, commentAbortController.signal);
-      if (generation !== commentGeneration || requestOid !== commentOid) return;
-      if (data.code !== 0) {
-        console.error('[评论模块] API错误:', data.code, data.message);
-        return;
-      }
-      const list = document.getElementById('bili-comment-list');
-      if (!appendToList && list) list.innerHTML = '';
-      if (!appendToList) {
-        const topReply = data.data?.top?.upper;
-        if (topReply) appendCommentItem(topReply, true);
-      }
-      (data.data?.replies || []).forEach(r => appendCommentItem(r, false));
-      commentTotalCount = Number(data.data?.cursor?.all_count || data.data?.cursor?.total || commentTotalCount || 0);
-      const totalEl = document.getElementById('bili-total-reply') || document.querySelector('.comment-container .total-reply');
-      if (totalEl) totalEl.textContent = String(commentTotalCount);
-      const nextOffset = data.data?.cursor?.pagination_reply?.next_offset || '';
-      const isEnd = !nextOffset || !!data.data?.cursor?.is_end;
-      commentIsEnd = isEnd;
-      commentNextOffset = nextOffset;
-      if (options.enableReplyPagination) {
-        if (!isEnd) commentPageOffsets[commentCurrentPage + 1] = nextOffset;
-        updatePaginationControls();
-      } else {
-        if (isEnd) {
-          const endEl = document.getElementById('bili-comment-end');
-          if (endEl) endEl.style.display = 'block';
-        }
-      }
-    } catch(e) {
-      if (e?.name === 'AbortError') return;
-      console.error('[评论模块] 加载评论失败:', e);
-    } finally {
-      if (generation === commentGeneration) {
-        commentIsLoading = false;
-        if (loader) loader.style.display = 'none';
-      }
-    }
-  }
-
-  function updatePaginationControls() {
-    const pageInfo = document.getElementById('bili-page-info');
-    const prevBtn = document.getElementById('bili-prev-page');
-    const nextBtn = document.getElementById('bili-next-page');
-    const jumpInput = document.getElementById('bili-jump-page-input');
-    const totalPages = commentTotalCount ? Math.max(1, Math.ceil(commentTotalCount / COMMENT_PAGE_SIZE)) : 0;
-    if (pageInfo) pageInfo.textContent = totalPages ? `第 ${commentCurrentPage + 1} / ${totalPages} 页` : `第 ${commentCurrentPage + 1} 页`;
-    if (prevBtn) prevBtn.disabled = commentCurrentPage === 0;
-    if (nextBtn) nextBtn.disabled = commentIsEnd;
-    if (jumpInput) {
-      jumpInput.max = totalPages || '';
-      jumpInput.placeholder = totalPages ? `1-${totalPages}` : '页码';
-    }
-  }
-
-  async function ensureCommentPageOffset(targetPage) {
-    if (targetPage < 0) return false;
-    if (commentPageOffsets[targetPage] !== undefined) return true;
-
-    let knownIndex = commentPageOffsets.length - 1;
-    while (knownIndex >= 0 && commentPageOffsets[knownIndex] === undefined) knownIndex--;
-    if (knownIndex < 0) return false;
-
-    while (knownIndex < targetPage) {
-      const data = await getCommentPaginationData(commentPageOffsets[knownIndex] || '');
-      if (data.code !== 0) return false;
-      const nextOffset = data.data?.cursor?.pagination_reply?.next_offset || '';
-      if (!nextOffset) return false;
-      commentPageOffsets[knownIndex + 1] = nextOffset;
-      knownIndex++;
-    }
-    return true;
-  }
-
-  async function jumpToCommentPage(pageNum) {
-    if (commentIsLoading) return;
-    const totalPages = commentTotalCount ? Math.max(1, Math.ceil(commentTotalCount / COMMENT_PAGE_SIZE)) : 0;
-    if (!Number.isFinite(pageNum) || pageNum < 1) return;
-    if (totalPages && pageNum > totalPages) pageNum = totalPages;
-
-    const targetIndex = pageNum - 1;
-    const loader = document.getElementById('bili-comment-loader');
-    commentIsLoading = true;
-    if (loader) {
-      loader.textContent = `正在定位第 ${pageNum} 页...`;
-      loader.style.display = 'block';
-    }
-    const ok = await ensureCommentPageOffset(targetIndex);
-    commentIsLoading = false;
-    if (loader) {
-      loader.textContent = '加载中...';
-      loader.style.display = 'none';
-    }
-    if (!ok) return;
-
-    commentCurrentPage = targetIndex;
-    commentIsEnd = false;
-    await loadCommentPage(commentPageOffsets[targetIndex] || '', false);
-  }
-
-  // 参考 DD1969：只替换评论容器本身，绝不全站 hide / 不动顶栏
-  function buildStandardCommentShellHtml() {
-    return `
-      <div class="comment-container" id="bili-custom-comments">
-        <div class="reply-header bili-comment-header">
-          <div class="reply-navigation">
-            <ul class="nav-bar" style="display:flex;justify-content:space-between;align-items:center;list-style:none;margin:0;padding:0 0 12px;border-bottom:1px solid currentColor">
-              <li class="nav-title bili-comment-title" style="font-size:18px;font-weight:700">评论 <span class="total-reply" id="bili-total-reply"></span></li>
-              <li class="nav-sort bili-comment-sort" style="display:flex;gap:16px">
-                <span class="sort-btn hot-sort active" data-sort="2">最热</span>
-                <span class="sort-btn time-sort" data-sort="0">最新</span>
-              </li>
-            </ul>
-          </div>
-        </div>
-        <div class="reply-warp">
-          <div class="reply-list" id="bili-comment-list"></div>
-          <div id="bili-comment-loader" style="display:none;text-align:center;padding:16px">加载中...</div>
-          <div id="bili-comment-end" style="display:none;text-align:center;padding:16px;font-size:13px">没有更多评论了</div>
-          ${options.enableReplyPagination
-            ? `<div id="bili-comment-pagination"><button id="bili-prev-page" disabled>上一页</button><span id="bili-page-info">第 1 页</span><button id="bili-next-page">下一页</button><label class="bili-page-jump">跳至 <input id="bili-jump-page-input" type="number" min="1" inputmode="numeric" /><button id="bili-jump-page">跳转</button></label></div>`
-            : `<div id="bili-scroll-anchor"></div>`}
-        </div>
-      </div>`;
-  }
-
-  function isSafeCommentHost(el) {
-    if (!el || el.nodeType !== 1) return false;
-    if (el.closest?.('.bili-header, #bili-header-container, #biliMainHeader, .fixed-header, .header-login-entry, .right-entry')) return false;
-    // 顶栏/全局节点绝不替换
-    if (el === document.body || el === document.documentElement || el.id === 'app' || el.id === 'bili-header-container') return false;
-    return true;
-  }
-
-  function findNativeCommentHost() {
-    // 优先级：标准容器 > 旧容器 > web component > 明确评论挂载点
-    return (
-      document.querySelector('.comment-container') ||
-      document.querySelector('.comment-wrapper .common') ||
-      document.querySelector('bili-comments') ||
-      document.querySelector('#commentapp') ||
-      document.querySelector('.bili-comment-container') ||
-      document.querySelector('.comment-wrap > .bili-comment-container') ||
-      null
-    );
-  }
-
-  async function setupStandardCommentContainer() {
-    const host = await new Promise((resolve, reject) => {
-      let n = 0;
-      const timer = setInterval(() => {
-        const el = findNativeCommentHost();
-        if (el && isSafeCommentHost(el)) {
-          clearInterval(timer);
-          resolve(el);
-          return;
-        }
-        if (++n > 100) {
-          clearInterval(timer);
-          reject(new Error('未找到安全的评论容器'));
-        }
-      }, 150);
-    });
-
-    // 已是我们的壳：直接复用
-    if (host.id === 'bili-custom-comments' || host.querySelector?.('#bili-comment-list')) {
-      return host.closest?.('#bili-custom-comments') || host;
-    }
-
-    // 已是标准 .comment-container：清空列表区，挂上我们的列表 id
-    if (host.classList?.contains('comment-container') && isSafeCommentHost(host)) {
-      let list = host.querySelector('.reply-list');
-      if (!list) {
-        const warp = host.querySelector('.reply-warp') || host;
-        list = document.createElement('div');
-        list.className = 'reply-list';
-        warp.appendChild(list);
-      }
-      list.id = 'bili-comment-list';
-      list.innerHTML = '';
-      host.id = host.id || 'bili-custom-comments';
-
-      // 排序按钮
-      if (!host.querySelector('.sort-btn')) {
-        const nav = host.querySelector('.reply-header, .nav-bar') || host;
-        const sortWrap = document.createElement('div');
-        sortWrap.className = 'bili-comment-sort';
-        sortWrap.style.cssText = 'display:flex;gap:16px;margin:8px 0';
-        sortWrap.innerHTML = `<span class="sort-btn hot-sort active" data-sort="2">最热</span><span class="sort-btn time-sort" data-sort="0">最新</span>`;
-        nav.appendChild(sortWrap);
-      }
-      if (!host.querySelector('#bili-comment-loader')) {
-        const loader = document.createElement('div');
-        loader.id = 'bili-comment-loader';
-        loader.style.cssText = 'display:none;text-align:center;padding:16px';
-        loader.textContent = '加载中...';
-        list.parentNode?.appendChild(loader);
-      }
-      if (!host.querySelector('#bili-comment-end')) {
-        const endEl = document.createElement('div');
-        endEl.id = 'bili-comment-end';
-        endEl.style.cssText = 'display:none;text-align:center;padding:16px;font-size:13px';
-        endEl.textContent = '没有更多评论了';
-        list.parentNode?.appendChild(endEl);
-      }
-      if (options.enableReplyPagination && !host.querySelector('#bili-comment-pagination')) {
-        const pager = document.createElement('div');
-        pager.id = 'bili-comment-pagination';
-        pager.innerHTML = `<button id="bili-prev-page" disabled>上一页</button><span id="bili-page-info">第 1 页</span><button id="bili-next-page">下一页</button><label class="bili-page-jump">跳至 <input id="bili-jump-page-input" type="number" min="1" inputmode="numeric" /><button id="bili-jump-page">跳转</button></label>`;
-        list.parentNode?.appendChild(pager);
-      } else if (!options.enableReplyPagination && !host.querySelector('#bili-scroll-anchor')) {
-        const anchor = document.createElement('div');
-        anchor.id = 'bili-scroll-anchor';
-        list.parentNode?.appendChild(anchor);
-      }
-      return host;
-    }
-
-    // bili-comments / 非标准：只替换评论节点自身，不清空包含其他组件的父节点
-    if (!isSafeCommentHost(host)) {
-      throw new Error('评论容器不在安全挂载点，放弃替换以防误伤顶栏');
-    }
-    const template = document.createElement('template');
-    template.innerHTML = buildStandardCommentShellHtml().trim();
-    const customRoot = template.content.firstElementChild;
-    if (!customRoot) throw new Error('评论容器创建失败');
-    host.replaceWith(customRoot);
-    return customRoot;
-  }
-
-  // 动态/opus：只拦截评论 tab 容器挂载 BILI-COMMENTS，不碰全局 appendChild
-  function setupOfficialCommentModuleBlocker() {
-    if (!PAGE_RE.dynamic.test(location.href) && !PAGE_RE.opus.test(location.href)) return;
-    const tryPatch = () => {
-      const wrap = document.querySelector('.bili-tab-pane[role="tabpanel"] > .comment-wrap > .bili-comment-container, .comment-wrap .bili-comment-container');
-      if (!wrap || wrap.__bfqAppendPatched) return false;
-      wrap.__bfqAppendPatched = true;
-      const origin = wrap.appendChild.bind(wrap);
-      wrap.appendChild = function (node) {
-        if (node?.tagName === 'BILI-COMMENTS') return node;
-        return origin(node);
-      };
-      return true;
-    };
-    if (!tryPatch()) {
-      const timer = setInterval(() => { if (tryPatch()) clearInterval(timer); }, 300);
-      setTimeout(() => clearInterval(timer), 15000);
-    }
-  }
-
-  let duplicateOfficialCommentGuardInstalled = false;
-  function installDuplicateOfficialCommentGuard() {
-    if (duplicateOfficialCommentGuardInstalled) return;
-    duplicateOfficialCommentGuardInstalled = true;
-
-    const selector = [
-      'bili-comments',
-      '#commentapp',
-      '.bili-comment-container',
-      '.comment-wrap > .comment-container',
-      '.comment-wrapper .common'
-    ].join(',');
-
-    const isOurCommentRoot = (el) => {
-      if (!el || el.nodeType !== 1) return false;
-      return el.id === 'bili-custom-comments'
-        || el.id === 'bili-comment-list'
-        || !!el.closest?.('#bili-custom-comments')
-        || !!el.querySelector?.('#bili-custom-comments, #bili-comment-list');
-    };
-
-    const hideOfficialRoot = (el) => {
-      if (!el || el.nodeType !== 1 || isOurCommentRoot(el) || !isSafeCommentHost(el)) return;
-      el.dataset.bfqOfficialCommentHidden = '1';
-      el.setAttribute('aria-hidden', 'true');
-      el.style.setProperty('display', 'none', 'important');
-    };
-
-    const sweep = (root = document) => {
-      // 自绘区成功挂载后才隐藏官方区，避免挂载失败时页面无评论可看。
-      if (!document.getElementById('bili-comment-list')) return;
-      if (root.nodeType === 1 && root.matches?.(selector)) hideOfficialRoot(root);
-      root.querySelectorAll?.(selector).forEach(hideOfficialRoot);
-    };
-
-    sweep();
-    const observer = new MutationObserver((mutations) => {
-      for (const mutation of mutations) {
-        mutation.addedNodes.forEach((node) => {
-          if (node.nodeType === 1) sweep(node);
-        });
-      }
-    });
-    const start = () => {
-      if (document.body) observer.observe(document.body, { childList: true, subtree: true });
-    };
-    if (document.body) start();
-    else document.addEventListener('DOMContentLoaded', start, { once: true });
-  }
-
   // 原生评论区防重复输入框/占位符（穿透 Shadow DOM 去重，保留 B 站官方原生样式）
   let nativeCommentBoxDedupeInstalled = false;
   function dedupeNativeCommentBoxInRoot(root) {
@@ -3868,213 +3110,12 @@
     setInterval(sweep, 3000);
   }
 
-  async function initCommentModule() {
+  function initCommentModule() {
     if (!options.enableCommentUnlock) return;
     if (!isCommentDetailPage()) return;
     if (isBilibiliLoggedIn()) return;
-    // 默认走原生评论区协议解锁，不替换 DOM、不修改 B 站官方评论样式；仅在开启分页视图或试用模式兼容时才自绘
-    if (shouldUseNativeCommentUnlock()) {
-      installNativeCommentBoxDedupe();
-      console.log('[评论模块] 已启用原生评论区解锁（保持官方样式）');
-      return;
-    }
-
-    const target = await resolveCommentTarget();
-    if (!target?.oid) {
-      console.warn('[评论模块] 无法获取评论目标');
-      return;
-    }
-
-    // 参考 DD1969：替换评论容器内部结构 + 自调 WBI API；不做全站 hide
-    commentCurrentSortType = COMMENT_SORT.HOT;
-    commentIsLoading = false;
-    commentIsEnd = false;
-    commentNextOffset = '';
-    commentPageOffsets = [''];
-    commentCurrentPage = 0;
-    commentTotalCount = 0;
-
-    addStyle(`
-#bili-custom-comments,.comment-container#bili-custom-comments{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;font-size:15px;line-height:1.6;padding:16px 0;min-height:120px}
-#bili-custom-comments .bili-comment-header{margin-bottom:8px}
-#bili-custom-comments .bili-comment-title{font-size:20px;font-weight:700}
-#bili-custom-comments .bili-comment-sort{display:flex;gap:16px}
-#bili-custom-comments .sort-btn{cursor:pointer;font-size:14px;padding:4px 8px;border-radius:4px;transition:opacity .2s}
-#bili-custom-comments .sort-btn.active{font-weight:700}
-#bili-custom-comments .sort-btn:hover{opacity:.75}
-#bili-custom-comments .reply-item{display:flex;gap:12px;padding:16px 0;border-bottom:1px solid color-mix(in srgb,currentColor 18%,transparent)}
-#bili-custom-comments .reply-item.reply-top{border-radius:8px;padding:16px;margin-bottom:8px}
-#bili-custom-comments .reply-avatar img{width:40px;height:40px;border-radius:50%;object-fit:cover}
-#bili-custom-comments .reply-main{flex:1;min-width:0}
-#bili-custom-comments .reply-header{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
-#bili-custom-comments .reply-username{font-size:14px;line-height:1.4;font-weight:600;text-decoration:none}
-#bili-custom-comments .reply-username:hover{text-decoration:underline}
-#bili-custom-comments .reply-level{font-size:11px;padding:1px 4px;border-radius:3px;border:1px solid currentColor;opacity:.75}
-#bili-custom-comments .lv-3,#bili-custom-comments .lv-4,#bili-custom-comments .lv-5,#bili-custom-comments .lv-6{border-color:currentColor}
-#bili-custom-comments .reply-up-badge{font-size:11px;padding:1px 4px;border-radius:3px;border:1px solid currentColor}
-#bili-custom-comments .reply-up-badge-sm{font-size:10px;padding:0 3px}
-#bili-custom-comments .reply-text{font-size:15px;line-height:1.65;word-break:break-word;margin-bottom:8px}
-#bili-custom-comments .reply-emote{height:22px;vertical-align:middle}
-#bili-custom-comments .reply-emote.small{height:18px}
-#bili-custom-comments .reply-inline-link{text-decoration:underline}
-#bili-custom-comments .reply-inline-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-#bili-custom-comments .reply-images{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-#bili-custom-comments .reply-image-link{display:inline-block;max-width:min(100%,520px);line-height:0}
-#bili-custom-comments .reply-image{display:block;width:auto;max-width:100%;max-height:520px;object-fit:contain;border-radius:4px}
-#bili-custom-comments .reply-vote-card{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;margin-top:8px;padding:10px;border:1px solid currentColor;border-radius:6px;opacity:.9}
-#bili-custom-comments .reply-vote-card ul,#bili-custom-comments .reply-vote-note{grid-column:2;margin:0;padding-left:18px}
-#bili-custom-comments .reply-vote-icon{font-size:1.1em}
-#bili-custom-comments .reply-like-icon{font-size:12px}
-#bili-custom-comments .reply-mention{text-decoration:underline}
-#bili-custom-comments .reply-footer{display:flex;align-items:center;gap:16px;font-size:13px;opacity:.75}
-#bili-custom-comments .sub-reply-list{margin-top:10px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:8px;padding:8px 12px}
-#bili-custom-comments .sub-reply-item{display:flex;gap:8px;padding:6px 0;border-bottom:1px solid color-mix(in srgb,currentColor 18%,transparent)}
-#bili-custom-comments .sub-reply-item:last-child{border-bottom:none}
-#bili-custom-comments .sub-reply-avatar img{width:24px;height:24px;border-radius:50%;object-fit:cover}
-#bili-custom-comments .sub-reply-main{flex:1;min-width:0;font-size:14px;line-height:1.6}
-#bili-custom-comments .sub-reply-username{font-size:13px;font-weight:600;text-decoration:none;margin-right:2px}
-#bili-custom-comments .sub-reply-username:hover{text-decoration:underline}
-#bili-custom-comments .sub-reply-text{font-size:14px;word-break:break-word}
-#bili-custom-comments .sub-reply-time{font-size:12px;margin-left:6px;opacity:.75}
-#bili-custom-comments .sub-reply-more{cursor:pointer;font-size:13px;padding:8px 0;text-align:center;text-decoration:underline}
-#bili-custom-comments .sub-reply-more:hover{opacity:.8}
-#bili-custom-comments .sub-reply-loading{font-size:13px;padding:6px 0;text-align:center;opacity:.75}
-#bili-comment-pagination{display:flex;justify-content:center;align-items:center;gap:16px;padding:16px 0}
-#bili-comment-pagination button{padding:6px 16px;border:1px solid currentColor;border-radius:4px;cursor:pointer;background:transparent;color:inherit;transition:all .2s}
-#bili-comment-pagination button:hover:not(:disabled){opacity:.75}
-#bili-comment-pagination button:disabled{opacity:.5;cursor:not-allowed}
-#bili-page-info{font-size:14px}
-.bili-page-jump{display:flex;align-items:center;gap:6px;font-size:14px}
-#bili-jump-page-input{width:72px;height:30px;padding:0 8px;border:1px solid currentColor;border-radius:4px;outline:none;background:transparent;color:inherit}
-#bili-jump-page-input:focus{outline:1px solid currentColor}
-.login-tip,.fixed-reply-box{display:none!important}
-`);
-
-    let customEl;
-    try {
-      customEl = await setupStandardCommentContainer();
-    } catch (e) {
-      console.warn('[评论模块] 安全挂载失败，跳过评论重绘以免误伤顶栏:', e.message);
-      return;
-    }
-    setupOfficialCommentModuleBlocker();
-    installDuplicateOfficialCommentGuard();
-
-    commentGeneration++;
-    commentOid = target.oid;
-    commentType = target.type;
-    commentCreatorID = target.creator || 0;
-    console.log(`[评论模块] 初始化，oid=${commentOid}, type=${commentType}, creator=${commentCreatorID}`);
-
-    const bindSortAndPager = (root) => {
-      root.querySelectorAll('.sort-btn').forEach(btn => {
-        if (btn.dataset.bfqBound) return;
-        btn.dataset.bfqBound = '1';
-        btn.addEventListener('click', async () => {
-          const sort = parseInt(btn.dataset.sort, 10);
-          if (sort === commentCurrentSortType) return;
-          commentCurrentSortType = sort;
-          root.querySelectorAll('.sort-btn').forEach(b => b.classList.remove('active'));
-          btn.classList.add('active');
-          commentNextOffset = '';
-          commentPageOffsets = [''];
-          commentCurrentPage = 0;
-          commentTotalCount = 0;
-          commentIsEnd = false;
-          const endEl = document.getElementById('bili-comment-end');
-          if (endEl) endEl.style.display = 'none';
-          await loadCommentPage('', false);
-        });
-      });
-
-      if (options.enableReplyPagination) {
-        document.getElementById('bili-next-page')?.addEventListener('click', async () => {
-          if (commentIsEnd || commentIsLoading) return;
-          commentCurrentPage++;
-          await loadCommentPage(commentPageOffsets[commentCurrentPage] || '', false);
-        }, { once: false });
-        document.getElementById('bili-prev-page')?.addEventListener('click', async () => {
-          if (commentCurrentPage <= 0 || commentIsLoading) return;
-          commentCurrentPage--;
-          commentIsEnd = false;
-          await loadCommentPage(commentPageOffsets[commentCurrentPage] || '', false);
-        }, { once: false });
-        const jumpInput = document.getElementById('bili-jump-page-input');
-        document.getElementById('bili-jump-page')?.addEventListener('click', async () => {
-          await jumpToCommentPage(Number(jumpInput?.value));
-        });
-        jumpInput?.addEventListener('keydown', async (event) => {
-          if (event.key === 'Enter') await jumpToCommentPage(Number(jumpInput.value));
-        });
-      } else {
-        const anchor = document.getElementById('bili-scroll-anchor');
-        if (anchor && !anchor.dataset.bfqBound) {
-          anchor.dataset.bfqBound = '1';
-          const scrollObserver = new IntersectionObserver(async () => {
-            if (!commentIsLoading && !commentIsEnd && commentNextOffset) {
-              await loadCommentPage(commentNextOffset, true);
-            }
-          }, { rootMargin: '300px' });
-          scrollObserver.observe(anchor);
-        }
-      }
-    };
-
-    bindSortAndPager(customEl);
-    await loadCommentPage('', false);
-
-    // SPA 切视频：只重填列表，不重跑全站 DOM hide
-    let lastCommentKey = `${commentType}:${commentOid}`;
-    let commentSwitchChecking = false;
-    setInterval(async () => {
-      if (commentSwitchChecking) return;
-      commentSwitchChecking = true;
-      try {
-        const nextTarget = await resolveCommentTarget();
-        if (!nextTarget?.oid) return;
-        const nextKey = `${nextTarget.type}:${nextTarget.oid}`;
-        if (nextKey === lastCommentKey) return;
-        lastCommentKey = nextKey;
-        commentGeneration++;
-        commentAbortController?.abort();
-        commentAbortController = null;
-        commentIsLoading = false;
-        commentOid = nextTarget.oid;
-        commentType = nextTarget.type;
-        commentCreatorID = nextTarget.creator || 0;
-        console.log(`[评论模块] 检测到页面切换，新 oid=${commentOid}, type=${commentType}`);
-
-        // 若壳被 SPA 拆掉，仅在安全 host 上重建
-        if (!document.getElementById('bili-comment-list')) {
-          try {
-            customEl = await setupStandardCommentContainer();
-            bindSortAndPager(customEl);
-            installDuplicateOfficialCommentGuard();
-          } catch (e) {
-            console.warn('[评论模块] SPA 重建跳过:', e.message);
-            return;
-          }
-        }
-
-        commentCurrentSortType = COMMENT_SORT.HOT;
-        document.querySelectorAll('#bili-custom-comments .sort-btn, .comment-container .sort-btn').forEach(b => b.classList.remove('active'));
-        document.querySelector('#bili-custom-comments .sort-btn[data-sort="2"], .comment-container .sort-btn[data-sort="2"]')?.classList.add('active');
-        commentNextOffset = '';
-        commentPageOffsets = [''];
-        commentCurrentPage = 0;
-        commentTotalCount = 0;
-        commentIsEnd = false;
-        const totalEl = document.getElementById('bili-total-reply');
-        if (totalEl) totalEl.textContent = '0';
-        const list = document.getElementById('bili-comment-list');
-        if (list) list.innerHTML = '';
-        const endEl = document.getElementById('bili-comment-end');
-        if (endEl) endEl.style.display = 'none';
-        loadCommentPage('', false);
-      } finally {
-        commentSwitchChecking = false;
-      }
-    }, 1500);
+    installNativeCommentBoxDedupe();
+    console.log('[评论模块] 已启用原生评论区解锁（保持官方样式）');
   }
 
   /* ========== 1. 主模块安装 ========== */
@@ -4217,7 +3258,7 @@
 
   const isLoginPromptDialog = (el) => {
     if (!el || el.nodeType !== 1 || isInHeader(el)) return false;
-    if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry, #qp-panel, #bili-custom-comments')) return false;
+    if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry, #qp-panel')) return false;
     const text = (el.textContent || '').trim();
     if (!text || text.length > 400 || !LOGIN_PROMPT_TEXT_RE.test(text)) return false;
     return !!el.matches?.('.bpx-player-dialog-wrap, .bpx-player-popup, .bili-dialog, [class*="dialog"], [class*="modal"], [class*="popup"], [class*="login"]');
@@ -4553,6 +3594,33 @@
                   if (Number.isFinite(hq) && hq > 0 && hq <= 32) return false;
                 } catch (e) {}
                 return true;
+              },
+              enumerable: !!desc?.enumerable,
+              configurable: true
+            };
+          } else if (prop === 'enableUnloginPlaybackRateLimit') {
+            desc = { get: () => false, enumerable: !!desc?.enumerable, configurable: true };
+          } else if (prop === 'bilingualStatus') {
+            desc = {
+              get() {
+                try {
+                  if (this?.subtitleStore?.isAssMode) return 6;
+                  const st = this?.subtitleStore?.state;
+                  const list = st?.languageList;
+                  const bi = st?.bilingual;
+                  return list && list.length ? (list.length > 1 ? (bi ? 4 : 3) : 2) : 0;
+                } catch (e) { return 0; }
+              },
+              enumerable: !!desc?.enumerable,
+              configurable: true
+            };
+          } else if (prop === 'translationStatus') {
+            desc = {
+              get() {
+                try {
+                  const list = this?.translationStore?.state?.langList;
+                  return list && list.length >= 1 ? 1 : null;
+                } catch (e) { return null; }
               },
               enumerable: !!desc?.enumerable,
               configurable: true
@@ -5393,16 +4461,9 @@
         <div class="qp-row">
           <div class="qp-label-wrap">
             <span class="qp-label">解锁全部评论</span>
-            <span class="qp-desc">默认保持 B 站官方原生样式</span>
+            <span class="qp-desc">保持 B 站官方原生评论样式，无样式破坏</span>
           </div>
           <span class="switch" data-key="enableCommentUnlock" data-status="${options.enableCommentUnlock ? 'on' : 'off'}"></span>
-        </div>
-        <div class="qp-row">
-          <div class="qp-label-wrap">
-            <span class="qp-label">分页加载评论</span>
-            <span class="qp-desc">开启后切换为带页码跳转的分页视图</span>
-          </div>
-          <span class="switch" data-key="enableReplyPagination" data-status="${options.enableReplyPagination ? 'on' : 'off'}"></span>
         </div>
       </div>
 
@@ -5516,8 +4577,6 @@
             options.isWaitUntilHighQualityLoaded = isOn;
           } else if (key === 'enableCommentUnlock') {
             options.enableCommentUnlock = isOn;
-          } else if (key === 'enableReplyPagination') {
-            options.enableReplyPagination = isOn;
           } else if (key === 'enableLiveAreaUnlock') {
             options.enableLiveAreaUnlock = isOn;
           } else if (key === 'enableProtocolUnlock') {
