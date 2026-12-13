@@ -4,10 +4,10 @@
 
 **高画质、完整只读评论与播放器增强，一份脚本集中解决。**
 
-[![Version](https://img.shields.io/badge/version-5.0.0--alpha.5-f59e0b?style=for-the-badge)](#更新日志)
+[![Version](https://img.shields.io/badge/version-5.0.0--alpha.6-f59e0b?style=for-the-badge)](#更新日志)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=for-the-badge)](https://www.gnu.org/licenses/gpl-3.0)
 [![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-安装-f97316?style=for-the-badge)](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B)
-[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.5-f59e0b?style=for-the-badge)](#安装)
+[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.6-f59e0b?style=for-the-badge)](#安装)
 
 在未登录状态下解锁视频画质与只读评论，并提供倍速、前进后退、长按临时加速、自动暂停防护和直播分区加载兜底。登录后继续保留通用播放器控制。
 
@@ -16,7 +16,7 @@
 </div>
 
 > [!TIP]
-> 当前源码版本为 `5.0.0-alpha.5`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
+> 当前源码版本为 `5.0.0-alpha.6`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
 
 ## 主要功能
 
@@ -35,13 +35,13 @@
 | 渠道 | 安装地址 | 说明 |
 |---|---|---|
 | Greasy Fork | [安装稳定发布版](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B) | 使用平台更新机制 |
-| jsDelivr | [安装 v5.0.0-alpha.5](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.5/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.5` |
+| jsDelivr | [安装 v5.0.0-alpha.6](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.6/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.6` |
 | GitHub | [查看源码](https://github.com/zhikanyeye/Bilibili-Freeview) | 查看代码、提交记录与 Issues |
 
 安装后打开支持的 B 站页面即可运行。画质、评论、直播和防登录功能建议在未登录窗口中测试。
 
 > [!IMPORTANT]
-> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.5`，可避免分支后续变化影响当前安装内容。
+> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.6`，可避免分支后续变化影响当前安装内容。
 
 ## 快速使用
 
@@ -167,6 +167,13 @@
 ## 更新日志
 
 以下内容记录各版本当时的行为。当前功能、入口和限制以前文说明为准。
+
+### v5.0.0-alpha.6 (2026-12-13)
+
+- 视频本身无 1080P 时自动以服务端声明的最高画质为上限，不再反复尝试切画质或重签（#35）。
+- 修复首次进页误判切视频、移除激进 `player.reload()` 与 `play` 事件强切画质，解决火狐浏览器一播放即暂停及播放 5 秒左右卡顿/异常问题（#38、#37）。
+- 移除顶栏与搜索下拉面板的强制 `position: relative`，修复搜索下拉栏上移遮挡搜索框以及首页下滑后顶栏与频道栏出现空隙的问题（#36、#37）。
+- 对齐播放页倍速按钮高度与基线，放大并规范自绘评论区 ID 与正文字号，并增强非顶栏登录弹窗隐藏（#37）。
 
 ### v5.0.0-alpha.5 (2026-11-06)
 

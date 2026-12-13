@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.5
+// @version      5.0.0-alpha.6
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -213,13 +213,20 @@
 
   // 吞掉 SSR 写入的低质 __playinfo__，只接受 writePlayinfo 写入的高清数据
   let _playinfoCache = null;
+  let _videoMaxQn = 0;
+  let _actualPlayurlMaxQn = 0;
+  let _refetchFailStreak = 0;
   let _playinfoWriteAllow = false;
   let _playinfoKey = ''; // aid_cid，避免 SPA 切视频串流
   let _videoGeneration = 0;
+  let _forceQualityTimer = null;
   function clearPlayinfoSSR() {
     try {
       _playinfoCache = null;
       _playinfoKey = '';
+      _videoMaxQn = 0;
+      _actualPlayurlMaxQn = 0;
+      _refetchFailStreak = 0;
       Object.defineProperty(unsafeWindow, '__playinfo__', {
         get: () => _playinfoCache,
         set: (v) => { if (_playinfoWriteAllow) _playinfoCache = v; },
@@ -354,7 +361,7 @@
   // 同步 localStorage 默认画质，避免 SPA 切片后按 16/360 初始化
   function patchPlayerProfileQuality() {
     try {
-      const qn = getTargetQn();
+      const qn = getEffectiveTargetQn();
       const key = 'bpx_player_profile';
       let profile = {};
       try { profile = JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (e) { profile = {}; }
@@ -370,44 +377,33 @@
   // 强制切到目标画质（协议级也走，避免卡在 480/360）
   function forcePlayerTargetQuality(reason = 'protocol') {
     try {
-      const map = { 1080: 80, 720: 64, 480: 32, 360: 16 };
-      const target = map[options.preferQuality] || 80;
+      const target = getEffectiveTargetQn();
       const player = unsafeWindow.player;
       if (!player) return false;
 
-      // 部分版本优先 setQuality
-      if (typeof player.setQuality === 'function') {
-        Promise.resolve(player.setQuality(target)).catch(() => {});
+      const supported = getSupportedQualityValues(player);
+      let qn = target;
+      if (Array.isArray(supported) && supported.length) {
+        if (supported.includes(target)) qn = target;
+        else {
+          const lower = supported.filter(q => q <= target);
+          qn = lower.length ? Math.max(...lower) : Math.max(...supported);
+        }
       }
+
+      // 当前画质已达有效目标档时不再重复触碰播放器，避免卡顿或触发火狐自动暂停
+      const cur = getCurrentPlayerQuality(player);
+      if (cur != null && cur >= qn) return false;
 
       if (typeof player.requestQuality === 'function') {
-        const supported = getSupportedQualityValues(player);
-        let qn = target;
-        if (Array.isArray(supported) && supported.length) {
-          if (supported.includes(target)) qn = target;
-          else {
-            const lower = supported.filter(q => q <= target);
-            qn = lower.length ? Math.max(...lower) : Math.max(...supported);
-          }
-        }
         Promise.resolve(player.requestQuality(qn)).catch(() => {});
-      } else if (typeof player.setQuality !== 'function') {
-        return false;
+        return true;
       }
-
-      // 写入高清流后，部分场景需 reload 媒体源才能真正切档
-      try {
-        const cur = player.getCurrentQuality?.();
-        if (cur != null && cur < target && typeof player.reload === 'function') {
-          // 仅在持续低档时 reload，避免频繁打断
-          if (!player.__bfqReloadAt || Date.now() - player.__bfqReloadAt > 4000) {
-            player.__bfqReloadAt = Date.now();
-            Promise.resolve(player.reload()).catch(() => {});
-          }
-        }
-      } catch (e) {}
-
-      return true;
+      if (typeof player.setQuality === 'function') {
+        Promise.resolve(player.setQuality(qn)).catch(() => {});
+        return true;
+      }
+      return false;
     } catch (e) {
       return false;
     }
@@ -436,14 +432,17 @@
   }
 
   function getKnownQualityState(player = unsafeWindow.player) {
+    const effectiveTarget = getEffectiveTargetQn();
     const current = getCurrentPlayerQuality(player);
-    if (current != null) return current >= getTargetQn() ? 'high' : 'low';
+    if (current != null) return current >= effectiveTarget ? 'high' : 'low';
     try {
       const label = document.querySelector('.bpx-player-ctrl-quality-result, .bpx-player-ctrl-quality-name')?.textContent?.trim();
       if (!label || /自动/.test(label)) return 'unknown';
       if (/4K|8K|杜比|Dolby|HDR|超高清/i.test(label)) return 'high';
       const height = label.match(/\b(360|480|720|1080|1440|2160|4320)\s*[pP]\b/);
-      if (height) return Number(height[1]) >= Number(options.preferQuality) ? 'high' : 'low';
+      const qnToHeight = { 16: 360, 32: 480, 64: 720, 80: 1080 };
+      const targetHeight = qnToHeight[effectiveTarget] || Number(options.preferQuality);
+      if (height) return Number(height[1]) >= targetHeight ? 'high' : 'low';
       return 'unknown';
     } catch (e) {
       return 'unknown';
@@ -454,14 +453,23 @@
     return Boolean(enabled) && qualityState === 'low' && now - lastActionAt >= 5000;
   }
 
-  function scheduleForceQuality(times = 12, gap = 500) {
+  function scheduleForceQuality(times = 6, gap = 500) {
+    if (_forceQualityTimer) {
+      clearTimeout(_forceQualityTimer);
+      _forceQualityTimer = null;
+    }
+    const generation = _videoGeneration;
     let n = 0;
     const tick = () => {
+      _forceQualityTimer = null;
+      if (generation !== _videoGeneration) return;
+      const cur = getCurrentPlayerQuality(unsafeWindow.player);
+      if (cur != null && cur >= getEffectiveTargetQn()) return;
       forcePlayerTargetQuality('retry-' + n);
       n += 1;
-      if (n < times) setTimeout(tick, gap);
+      if (n < times) _forceQualityTimer = setTimeout(tick, gap);
     };
-    setTimeout(tick, 80);
+    _forceQualityTimer = setTimeout(tick, 120);
   }
 
   function maxQnOfPlayurl(json) {
@@ -548,8 +556,7 @@
         json = normalizePlayurlQuality(json);
         const reqKey = `${bvid || aid}_${cid}`;
         if (generation !== _videoGeneration) return false;
-        writePlayinfo(json, reqKey, generation);
-        scheduleForceQuality(12, 350);
+        writePlayinfo(json, reqKey, generation, true);
         console.log('[Bilibili脚本] 主动重签 playurl 成功:', reason, reqKey, 'qn=', json?.data?.quality);
         return true;
       }
@@ -565,7 +572,9 @@
       if (!json || json.code !== 0) return;
       const player = unsafeWindow.player;
       if (!player) return;
-      const target = getTargetQn();
+      const target = getEffectiveTargetQn();
+      const curNow = getCurrentPlayerQuality(player);
+      if (curNow != null && curNow >= target) return;
       const payload = json.data || json;
 
       // 常见内部入口：updatePlayurl / setPlayurl / reloadMedia
@@ -596,36 +605,47 @@
         }
       } catch (e) {}
 
-      if (typeof player.setQuality === 'function') {
-        Promise.resolve(player.setQuality(target)).catch(() => {});
-      }
-      if (typeof player.requestQuality === 'function') {
-        Promise.resolve(player.requestQuality(target)).catch(() => {});
-      }
+      forcePlayerTargetQuality('apply-' + reason);
 
       // 若仍低档，延迟再推一轮（给 SPA 播放器换源时间）
+      const generation = _videoGeneration;
       setTimeout(() => {
         try {
-          const cur = player.getCurrentQuality?.();
-          if (cur != null && cur < target) {
-            if (typeof player.requestQuality === 'function') {
-              Promise.resolve(player.requestQuality(target)).catch(() => {});
-            }
-            if (typeof player.setQuality === 'function') {
-              Promise.resolve(player.setQuality(target)).catch(() => {});
-            }
+          if (generation !== _videoGeneration) return;
+          const cur = getCurrentPlayerQuality(player);
+          if (cur != null && cur < getEffectiveTargetQn()) {
+            forcePlayerTargetQuality('apply-delay-' + reason);
           }
         } catch (e) {}
       }, 600);
     } catch (e) {}
   }
 
+  // 首次进入页面时 __INITIAL_STATE__ 滞后，BVxxx_ -> BVxxx_cid 属于同视频补齐 cid，不是 SPA 切视频
+  function isSameVideoInitialHydration(prevKey, nextKey) {
+    if (!prevKey || !nextKey || prevKey === nextKey) return false;
+    const prevParts = String(prevKey).split('_');
+    const nextParts = String(nextKey).split('_');
+    if (prevParts.length !== 2 || nextParts.length !== 2) return false;
+    return !!prevParts[0]
+      && prevParts[0].toUpperCase() === nextParts[0].toUpperCase()
+      && !prevParts[1]
+      && !!nextParts[1];
+  }
+
   let _spaResetToken = 0;
   function resetPlayinfoForNewVideo(reason = 'spa') {
     const token = ++_spaResetToken;
     const generation = ++_videoGeneration;
+    if (_forceQualityTimer) {
+      clearTimeout(_forceQualityTimer);
+      _forceQualityTimer = null;
+    }
     _playinfoCache = null;
     _playinfoKey = '';
+    _videoMaxQn = 0;
+    _actualPlayurlMaxQn = 0;
+    _refetchFailStreak = 0;
     ensureFakeLoginCookie();
     patchPlayerProfileQuality();
     try {
@@ -644,21 +664,22 @@
       try { unsafeWindow.__playinfo__ = null; } catch (e2) {}
     }
 
-    // 等待 state 对齐后再重签，避免用旧 aid/cid 抢跑
+    // 等待 state 对齐后再重签，避免用旧 aid/cid 抢跑；若已达标则不再重复重签
     const run = async (tag) => {
       if (token !== _spaResetToken) return;
+      const cur = getCurrentPlayerQuality(unsafeWindow.player);
+      if (cur != null && cur >= getEffectiveTargetQn() && _actualPlayurlMaxQn >= getEffectiveTargetQn()) return;
       await proactiveRefetchPlayurl(tag, null, generation);
       if (token !== _spaResetToken) return;
-      scheduleForceQuality(10, 400);
+      scheduleForceQuality(4, 450);
     };
 
     run(reason);
-    setTimeout(() => run(reason + '-delay1'), 700);
-    setTimeout(() => run(reason + '-delay2'), 1800);
     setTimeout(() => {
       if (token !== _spaResetToken) return;
-      scheduleForceQuality(8, 600);
-    }, 3500);
+      const cur = getCurrentPlayerQuality(unsafeWindow.player);
+      if (cur == null || cur < getEffectiveTargetQn()) run(reason + '-delay1');
+    }, 1000);
     console.log('[Bilibili脚本] 视频切换，清理 playinfo 并强制目标画质:', reason, getCurrentVideoKey());
   }
 
@@ -676,6 +697,10 @@
       const pathChanged = path !== lastPath || href !== lastHref;
       const keyChanged = key && key !== lastVideoKey;
       if (!pathChanged && !keyChanged) return;
+      if (!pathChanged && isSameVideoInitialHydration(lastVideoKey, key)) {
+        lastVideoKey = key;
+        return;
+      }
       lastPath = path;
       lastHref = href;
       lastVideoKey = key || lastVideoKey;
@@ -693,7 +718,13 @@
         setTimeout(() => {
           const afterPath = location.pathname;
           const afterKey = getCurrentVideoKey();
-          if (afterPath !== beforePath || afterKey !== beforeKey) {
+          const pathChanged = afterPath !== beforePath;
+          const keyChanged = afterKey && afterKey !== beforeKey;
+          if (!pathChanged && isSameVideoInitialHydration(beforeKey, afterKey)) {
+            lastVideoKey = afterKey;
+            return;
+          }
+          if (pathChanged || keyChanged) {
             lastPath = afterPath;
             lastHref = location.href;
             lastVideoKey = afterKey || beforeKey;
@@ -734,20 +765,20 @@
       dropStarted = true;
       setInterval(() => {
         try {
-          const target = getTargetQn();
+          const target = getEffectiveTargetQn();
           const player = unsafeWindow.player;
           const cur = getCurrentPlayerQuality(player);
           const supported = getSupportedQualityValues(player);
           if (cur == null) return;
 
-          // 菜单已有 1080 但当前仍是 360：说明流未真正切档
+          // 菜单已有目标档但当前仍是低档：说明流未真正切档
           const stuckLow = cur < target;
           const menuHasTarget = Array.isArray(supported) && supported.includes(target);
 
           if (stuckLow) {
             forcePlayerTargetQuality(menuHasTarget ? 'drop-exact' : 'drop-watch');
-            // 持续卡低档时主动重签 playurl（节流）
-            if (Date.now() - lastRefetchAt > 5000 && options.enableProtocolUnlock) {
+            // 持续卡低档时主动重签 playurl（节流，且避免服务端已封顶时无限重签）
+            if (_refetchFailStreak < 2 && Date.now() - lastRefetchAt > 5000 && options.enableProtocolUnlock) {
               lastRefetchAt = Date.now();
               proactiveRefetchPlayurl('drop-stuck');
             }
@@ -793,23 +824,24 @@
     }, 300);
     setTimeout(() => clearInterval(waitPlayer), 30000);
 
-    // 媒体质量事件 / 播放开始时再强制一次
+    // 媒体元数据加载完成后检查画质；不在 play 事件里强行切档/重签，避免火狐一播放就立即暂停
     const bindMediaQualityHook = () => {
       try {
         const media = unsafeWindow.player?.mediaElement?.();
         if (!media || media.dataset.bfqQualityHook) return;
         media.dataset.bfqQualityHook = '1';
         const reforce = () => {
-          scheduleForceQuality(6, 400);
-          if (options.enableProtocolUnlock) {
-            const cur = unsafeWindow.player?.getCurrentQuality?.();
-            if (cur != null && cur < getTargetQn() && Date.now() - lastRefetchAt > 3000) {
+          const target = getEffectiveTargetQn();
+          const cur = getCurrentPlayerQuality(unsafeWindow.player);
+          if (cur != null && cur >= target) return;
+          scheduleForceQuality(3, 500);
+          if (options.enableProtocolUnlock && _refetchFailStreak < 2) {
+            if (cur != null && cur < target && Date.now() - lastRefetchAt > 5000) {
               lastRefetchAt = Date.now();
               proactiveRefetchPlayurl('media-event');
             }
           }
         };
-        media.addEventListener('play', reforce, true);
         media.addEventListener('loadeddata', reforce, true);
         media.addEventListener('loadedmetadata', reforce, true);
       } catch (e) {}
@@ -1327,21 +1359,34 @@
   const PROTOCOL_UNLOCK_TARGET_QN = 80;
   let playurlUnlockInstalled = false;
 
-  function writePlayinfo(json, requestKey = '', generation = _videoGeneration) {
+  function writePlayinfo(json, requestKey = '', generation = _videoGeneration, pushToPlayer = false) {
     try {
       if (!json || json.code !== 0 || generation !== _videoGeneration) return false;
+      const isNewKey = !!(requestKey && requestKey !== _playinfoKey);
+      const declared = declaredMaxQn(json);
+      const actual = maxQnOfPlayurl(json);
+      _videoMaxQn = isNewKey ? declared : Math.max(_videoMaxQn, declared);
+      _actualPlayurlMaxQn = isNewKey ? actual : Math.max(_actualPlayurlMaxQn, actual);
+      const desired = _videoMaxQn > 0 ? Math.min(getTargetQn(), _videoMaxQn) : getTargetQn();
+      if (actual > 0 && actual < desired) {
+        _refetchFailStreak += 1;
+      } else if (actual >= desired) {
+        _refetchFailStreak = 0;
+      }
       if (requestKey) _playinfoKey = requestKey;
       _playinfoWriteAllow = true;
       _playinfoCache = json;
       try { unsafeWindow.__playinfo__ = json; } catch (e) {}
       _playinfoWriteAllow = false;
-      // SPA 切片后播放器实例已在，需主动推高清流
-      applyHighQualityToPlayer(json, 'write-playinfo');
-      setTimeout(() => forcePlayerTargetQuality('after-playinfo'), 100);
-      setTimeout(() => forcePlayerTargetQuality('after-playinfo-2'), 500);
-      setTimeout(() => forcePlayerTargetQuality('after-playinfo-3'), 1200);
-      setTimeout(() => forcePlayerTargetQuality('after-playinfo-4'), 2500);
-      scheduleForceQuality(8, 450);
+      // 仅在主动重签（非拦截播放器自身请求）且当前画质未达标时，才向已存在的 player 推送高清流
+      const cur = getCurrentPlayerQuality(unsafeWindow.player);
+      const effectiveTarget = getEffectiveTargetQn();
+      if (pushToPlayer && (cur == null || cur < effectiveTarget)) {
+        applyHighQualityToPlayer(json, 'write-playinfo');
+      }
+      if (cur == null || cur < effectiveTarget) {
+        scheduleForceQuality(4, 450);
+      }
       return true;
     } catch (e) {
       _playinfoWriteAllow = false;
@@ -1378,6 +1423,31 @@
     return map[options.preferQuality] || PROTOCOL_UNLOCK_TARGET_QN;
   }
 
+  // 服务端声明的该视频最高画质（取 support_formats / accept_quality，未登录锁档的高清档也会被列出）
+  function declaredMaxQn(json) {
+    try {
+      const d = json?.data;
+      if (!d) return 0;
+      const list = [];
+      if (Array.isArray(d.support_formats)) d.support_formats.forEach(f => f && f.quality && list.push(f.quality));
+      if (Array.isArray(d.accept_quality)) list.push(...d.accept_quality);
+      if (!list.length && d.quality) list.push(d.quality);
+      return list.length ? Math.max(...list) : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  // 视频本身没有目标画质（如最高仅 720P）或多次重签仍达不到更高档时，不再反复尝试切换/重试
+  function getEffectiveTargetQn() {
+    let target = getTargetQn();
+    if (_videoMaxQn > 0) target = Math.min(target, _videoMaxQn);
+    if (_refetchFailStreak >= 2 && _actualPlayurlMaxQn > 0) {
+      target = Math.min(target, _actualPlayurlMaxQn);
+    }
+    return target;
+  }
+
   async function buildPlayurlUrl(rawUrl, useTryLook = true) {
     const url = new URL(rawUrl, location.href);
     const params = {};
@@ -1398,8 +1468,9 @@
       const data = json.data || {};
       if (data.isPreview === 1 || data.preview === 1) return true;
       if (data.need_login === 1 || data.need_login === true) return true;
-      // 必须达到用户目标档（默认 1080=80），480/360 一律视为失败并重试
-      const target = getTargetQn();
+      // 以服务端声明的该视频最高画质为上限，避免无 1080P 的视频反复重试
+      const declared = declaredMaxQn(json);
+      const target = declared > 0 ? Math.min(getTargetQn(), declared) : getTargetQn();
       if (data.dash && Array.isArray(data.dash.video) && data.dash.video.length > 0) {
         return Math.max(...data.dash.video.map(v => v.id || 0)) < target;
       }
@@ -1586,6 +1657,9 @@
           if (reqKey && _playinfoKey && reqKey !== _playinfoKey) {
             _playinfoCache = null;
             _playinfoKey = '';
+            _videoMaxQn = 0;
+            _actualPlayurlMaxQn = 0;
+            _refetchFailStreak = 0;
           }
           ensureFakeLoginCookie();
           patchPlayerProfileQuality();
@@ -1594,20 +1668,18 @@
           if (hasPlayableMedia(json1) && !isTrialOnlyPlayurl(json1)) {
             json1 = normalizePlayurlQuality(json1);
             if (requestGeneration === _videoGeneration) {
-              writePlayinfo(json1, reqKey, requestGeneration);
-              scheduleForceQuality(8, 400);
+              writePlayinfo(json1, reqKey, requestGeneration, false);
             }
             if (requestGeneration !== _videoGeneration) return originFetch(input, init);
             return createReusableJsonResponse(JSON.stringify(json1));
           }
 
-          console.warn('[Bilibili脚本] try_look 未达目标画质，重试 qn=' + getTargetQn());
+          console.warn('[Bilibili脚本] try_look 未达目标画质，重试 qn=' + getEffectiveTargetQn());
           const { json: json2 } = await fetchPlayurlJson(rawUrl, false);
           let pick = pickPlayablePlayurl(json1, json2);
           if (pick) pick = normalizePlayurlQuality(pick);
           if (pick && requestGeneration === _videoGeneration) {
-            writePlayinfo(pick, reqKey, requestGeneration);
-            scheduleForceQuality(10, 450);
+            writePlayinfo(pick, reqKey, requestGeneration, false);
           }
           if (!pick) return originFetch(input, init);
           if (requestGeneration !== _videoGeneration) return originFetch(input, init);
@@ -1695,6 +1767,9 @@
           if (reqKey && _playinfoKey && reqKey !== _playinfoKey) {
             _playinfoCache = null;
             _playinfoKey = '';
+            _videoMaxQn = 0;
+            _actualPlayurlMaxQn = 0;
+            _refetchFailStreak = 0;
           }
           ensureFakeLoginCookie();
           patchPlayerProfileQuality();
@@ -1712,8 +1787,7 @@
           }
           json = normalizePlayurlQuality(json);
           if (requestGeneration !== _videoGeneration) return originSend.apply(xhr, args);
-          writePlayinfo(json, reqKey, requestGeneration);
-          scheduleForceQuality(10, 450);
+          writePlayinfo(json, reqKey, requestGeneration, false);
           emitXhrFakeResponse(xhr, json);
         } catch (e) {
           console.warn('[Bilibili脚本] XHR playurl 解锁失败:', e);
@@ -2490,50 +2564,50 @@
     commentTotalCount = 0;
 
     addStyle(`
-#bili-custom-comments,.comment-container#bili-custom-comments{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;font-size:14px;padding:16px 0;min-height:120px}
-.bili-comment-header{margin-bottom:8px}
-.bili-comment-title{font-size:18px;font-weight:700}
-.bili-comment-sort{display:flex;gap:16px}
-.sort-btn{cursor:pointer;font-size:14px;padding:4px 8px;border-radius:4px;transition:opacity .2s}
-.sort-btn.active{font-weight:700}
-.sort-btn:hover{opacity:.75}
-.reply-item{display:flex;gap:12px;padding:16px 0;border-bottom:1px solid color-mix(in srgb,currentColor 18%,transparent)}
-.reply-item.reply-top{border-radius:8px;padding:16px;margin-bottom:8px}
-.reply-avatar img{width:40px;height:40px;border-radius:50%;object-fit:cover}
-.reply-main{flex:1;min-width:0}
-.reply-header{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
-.reply-username{font-weight:600;text-decoration:none}
-.reply-username:hover{text-decoration:underline}
-.reply-level{font-size:11px;padding:1px 4px;border-radius:3px;border:1px solid currentColor;opacity:.75}
-.lv-3,.lv-4,.lv-5,.lv-6{border-color:currentColor}
-.reply-up-badge{font-size:11px;padding:1px 4px;border-radius:3px;border:1px solid currentColor}
-.reply-up-badge-sm{font-size:10px;padding:0 3px}
-.reply-text{line-height:1.7;word-break:break-word;margin-bottom:8px}
-.reply-emote{height:20px;vertical-align:middle}
-.reply-emote.small{height:16px}
-.reply-inline-link{text-decoration:underline}
-.reply-inline-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.reply-images{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
-.reply-image-link{display:inline-block;max-width:min(100%,520px);line-height:0}
-.reply-image{display:block;width:auto;max-width:100%;max-height:520px;object-fit:contain;border-radius:4px}
-.reply-vote-card{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;margin-top:8px;padding:10px;border:1px solid currentColor;border-radius:6px;opacity:.9}
-.reply-vote-card ul,.reply-vote-note{grid-column:2;margin:0;padding-left:18px}
-.reply-vote-icon{font-size:1.1em}
-.reply-like-icon{font-size:11px}
-.reply-mention{text-decoration:underline}
-.reply-footer{display:flex;align-items:center;gap:16px;font-size:12px;opacity:.75}
-.sub-reply-list{margin-top:10px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:8px;padding:8px 12px}
-.sub-reply-item{display:flex;gap:8px;padding:6px 0;border-bottom:1px solid color-mix(in srgb,currentColor 18%,transparent)}
-.sub-reply-item:last-child{border-bottom:none}
-.sub-reply-avatar img{width:24px;height:24px;border-radius:50%;object-fit:cover}
-.sub-reply-main{flex:1;min-width:0;font-size:13px;line-height:1.6}
-.sub-reply-username{font-weight:600;text-decoration:none;margin-right:2px}
-.sub-reply-username:hover{text-decoration:underline}
-.sub-reply-text{word-break:break-word}
-.sub-reply-time{font-size:11px;margin-left:6px;opacity:.75}
-.sub-reply-more{cursor:pointer;font-size:13px;padding:8px 0;text-align:center;text-decoration:underline}
-.sub-reply-more:hover{opacity:.8}
-.sub-reply-loading{font-size:13px;padding:6px 0;text-align:center;opacity:.75}
+#bili-custom-comments,.comment-container#bili-custom-comments{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB",sans-serif;font-size:15px;line-height:1.6;padding:16px 0;min-height:120px}
+#bili-custom-comments .bili-comment-header{margin-bottom:8px}
+#bili-custom-comments .bili-comment-title{font-size:20px;font-weight:700}
+#bili-custom-comments .bili-comment-sort{display:flex;gap:16px}
+#bili-custom-comments .sort-btn{cursor:pointer;font-size:14px;padding:4px 8px;border-radius:4px;transition:opacity .2s}
+#bili-custom-comments .sort-btn.active{font-weight:700}
+#bili-custom-comments .sort-btn:hover{opacity:.75}
+#bili-custom-comments .reply-item{display:flex;gap:12px;padding:16px 0;border-bottom:1px solid color-mix(in srgb,currentColor 18%,transparent)}
+#bili-custom-comments .reply-item.reply-top{border-radius:8px;padding:16px;margin-bottom:8px}
+#bili-custom-comments .reply-avatar img{width:40px;height:40px;border-radius:50%;object-fit:cover}
+#bili-custom-comments .reply-main{flex:1;min-width:0}
+#bili-custom-comments .reply-header{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+#bili-custom-comments .reply-username{font-size:14px;line-height:1.4;font-weight:600;text-decoration:none}
+#bili-custom-comments .reply-username:hover{text-decoration:underline}
+#bili-custom-comments .reply-level{font-size:11px;padding:1px 4px;border-radius:3px;border:1px solid currentColor;opacity:.75}
+#bili-custom-comments .lv-3,#bili-custom-comments .lv-4,#bili-custom-comments .lv-5,#bili-custom-comments .lv-6{border-color:currentColor}
+#bili-custom-comments .reply-up-badge{font-size:11px;padding:1px 4px;border-radius:3px;border:1px solid currentColor}
+#bili-custom-comments .reply-up-badge-sm{font-size:10px;padding:0 3px}
+#bili-custom-comments .reply-text{font-size:15px;line-height:1.65;word-break:break-word;margin-bottom:8px}
+#bili-custom-comments .reply-emote{height:22px;vertical-align:middle}
+#bili-custom-comments .reply-emote.small{height:18px}
+#bili-custom-comments .reply-inline-link{text-decoration:underline}
+#bili-custom-comments .reply-inline-links{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+#bili-custom-comments .reply-images{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+#bili-custom-comments .reply-image-link{display:inline-block;max-width:min(100%,520px);line-height:0}
+#bili-custom-comments .reply-image{display:block;width:auto;max-width:100%;max-height:520px;object-fit:contain;border-radius:4px}
+#bili-custom-comments .reply-vote-card{display:grid;grid-template-columns:auto 1fr;gap:4px 8px;margin-top:8px;padding:10px;border:1px solid currentColor;border-radius:6px;opacity:.9}
+#bili-custom-comments .reply-vote-card ul,#bili-custom-comments .reply-vote-note{grid-column:2;margin:0;padding-left:18px}
+#bili-custom-comments .reply-vote-icon{font-size:1.1em}
+#bili-custom-comments .reply-like-icon{font-size:12px}
+#bili-custom-comments .reply-mention{text-decoration:underline}
+#bili-custom-comments .reply-footer{display:flex;align-items:center;gap:16px;font-size:13px;opacity:.75}
+#bili-custom-comments .sub-reply-list{margin-top:10px;border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:8px;padding:8px 12px}
+#bili-custom-comments .sub-reply-item{display:flex;gap:8px;padding:6px 0;border-bottom:1px solid color-mix(in srgb,currentColor 18%,transparent)}
+#bili-custom-comments .sub-reply-item:last-child{border-bottom:none}
+#bili-custom-comments .sub-reply-avatar img{width:24px;height:24px;border-radius:50%;object-fit:cover}
+#bili-custom-comments .sub-reply-main{flex:1;min-width:0;font-size:14px;line-height:1.6}
+#bili-custom-comments .sub-reply-username{font-size:13px;font-weight:600;text-decoration:none;margin-right:2px}
+#bili-custom-comments .sub-reply-username:hover{text-decoration:underline}
+#bili-custom-comments .sub-reply-text{font-size:14px;word-break:break-word}
+#bili-custom-comments .sub-reply-time{font-size:12px;margin-left:6px;opacity:.75}
+#bili-custom-comments .sub-reply-more{cursor:pointer;font-size:13px;padding:8px 0;text-align:center;text-decoration:underline}
+#bili-custom-comments .sub-reply-more:hover{opacity:.8}
+#bili-custom-comments .sub-reply-loading{font-size:13px;padding:6px 0;text-align:center;opacity:.75}
 #bili-comment-pagination{display:flex;justify-content:center;align-items:center;gap:16px;padding:16px 0}
 #bili-comment-pagination button{padding:6px 16px;border:1px solid currentColor;border-radius:4px;cursor:pointer;background:transparent;color:inherit;transition:all .2s}
 #bili-comment-pagination button:hover:not(:disabled){opacity:.75}
@@ -2728,15 +2802,15 @@
     '[class*="login-tip"]'
   ].join(',');
 
-  /* 2-2 CSS：顶栏最高层级 + 更广登录层隐藏（仍避开顶栏内部） */
+  /* 2-2 CSS：顶栏最高层级 + 更广登录层隐藏（不覆盖 position，避免破坏吸顶 fixed 与搜索下拉 absolute） */
   addStyle(`
     .bili-header, #bili-header-container, .bili-header__bar, #biliMainHeader, .fixed-header {
-      position: relative !important; z-index: 100001 !important;
+      z-index: 100001 !important;
       pointer-events: auto !important; visibility: visible !important; opacity: 1 !important;
     }
     .bili-header .center-search-container, .bili-header .nav-search, .bili-header .nav-search-input,
     .bili-header .search-panel, .bili-header .search-panel-popover {
-      position: relative !important; z-index: 100002 !important;
+      z-index: 100002 !important;
       pointer-events: auto !important; visibility: visible !important; opacity: 1 !important;
     }
     /* 网页全屏时播放器 z-index 为 100000，顶栏需让出层级，否则会盖住播放器（#31）；:has 单独成组，避免不支持时整组失效 */
@@ -2766,9 +2840,9 @@
     }
     .bili-mini-mask, .bili-mini-login-mask, .mini-login-mask, .bili-login-v2-mask,
     .login-panel-mask, [class*="login-mask"], [class*="mini-login-mask"],
-    body > .bili-mini-login, body > .mini-login, body > .bili-login-v2-container,
-    body > .passport-login-pop, body > .passport-login-container,
-    body > .login-panel-popover, body > .login-panel,
+    .bili-mini-login, .bili-mini-login-wrapper, .bili-mini-login-right-panel,
+    .bili-login-v2-container, .passport-login-pop, .passport-login-container,
+    body > .mini-login, body > .login-panel-popover, body > .login-panel,
     .bpx-player-container .passport-login-tip-container,
     .bpx-player-container .login-tip {
       display: none !important; pointer-events: none !important;
@@ -3120,7 +3194,7 @@
 
     const requestTargetQuality = (reason = 'manual') => {
       if (!canActOnQuality()) return false;
-      const target = getTargetQn();
+      const target = getEffectiveTargetQn();
       try {
         const player = unsafeWindow.player;
         const supported = getSupportedQualityValues(player);
@@ -3276,8 +3350,8 @@
 
     /* ===== 倍速按钮（播放器原生右侧控制栏） ===== */
     addStyle(`
-#bfq-speed-control{position:relative;display:flex;align-items:center;align-self:stretch;height:100%;flex:0 0 auto}
-#bfq-speed-btn{display:flex;align-items:center;justify-content:center;gap:4px;padding:0 8px;height:100%;min-width:48px;color:#fff;cursor:pointer;font-size:13px;user-select:none;white-space:nowrap;opacity:.9;transition:opacity .2s}
+#bfq-speed-control{position:relative;display:inline-flex;align-items:center;justify-content:center;width:auto!important;min-width:48px;height:22px;line-height:22px;margin:0 6px 0 0;padding:0;flex:0 0 auto;vertical-align:middle}
+#bfq-speed-btn{display:inline-flex;align-items:center;justify-content:center;gap:3px;padding:0 4px;height:22px;line-height:22px;color:#fff;cursor:pointer;font-size:13px;user-select:none;white-space:nowrap;opacity:.9;transition:opacity .2s}
 #bfq-speed-btn:hover{opacity:1}
 :fullscreen #bfq-speed-control,:-webkit-full-screen #bfq-speed-control{display:none!important}
 #bfq-speed-btn .bfq-speed-label{font-weight:600;letter-spacing:.5px}
@@ -3647,6 +3721,9 @@
       controlEl?.remove();
       controlEl = document.createElement('div');
       controlEl.id = 'bfq-speed-control';
+      if (ui.controls.classList?.contains('bpx-player-control-bottom-right')) {
+        controlEl.className = 'bpx-player-ctrl-btn bfq-speed-control';
+      }
       btnEl = buildBtn();
       popEl = document.createElement('div');
       popEl.className = 'bfq-speed-pop';
