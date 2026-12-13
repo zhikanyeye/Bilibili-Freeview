@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.7
+// @version      5.0.0-alpha.8
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -122,11 +122,35 @@
     live: /^https:\/\/live\.bilibili\.com\//
   };
 
+  function isHomePage() {
+    const host = location.hostname.toLowerCase();
+    if (host !== 'www.bilibili.com' && host !== 'bilibili.com') return false;
+    return /^\/(?:zh-Hans\/?)?$/.test(location.pathname);
+  }
+
   function isPlaybackPage() {
     return PAGE_RE.video.test(location.href)
       || PAGE_RE.bangumi.test(location.href)
       || PAGE_RE.festival.test(location.href)
       || PAGE_RE.list.test(location.href);
+  }
+
+  function shouldUseNativeCommentUnlock() {
+    if (!options.enableCommentUnlock || options.enableReplyPagination) return false;
+    // 播放页关闭协议解锁（进入客户端试用模式）时不伪造登录态，以免隐藏试用按钮，改走兼容评论视图
+    if (isPlaybackPage() && !options.enableProtocolUnlock) return false;
+    return true;
+  }
+
+  function shouldEnableGuestSessionSpoof() {
+    if (isBilibiliLoggedIn() || isHomePage() || PAGE_RE.live.test(location.href)) return false;
+    if (isPlaybackPage()) return !!options.enableProtocolUnlock;
+    return shouldUseNativeCommentUnlock() && (
+      PAGE_RE.dynamic.test(location.href)
+      || PAGE_RE.opus.test(location.href)
+      || PAGE_RE.article.test(location.href)
+      || PAGE_RE.space.test(location.href)
+    );
   }
 
   /* ========== 工具函数 ========== */
@@ -204,12 +228,43 @@
     }
   }
 
+  // 阻止 B 站动态注入 miniLogin.js（60 秒强制登录遮罩与播放阻断的重要源头）
+  let miniLoginBlockerInstalled = false;
+  function installMiniLoginScriptBlocker() {
+    if (miniLoginBlockerInstalled || isBilibiliLoggedIn()) return;
+    miniLoginBlockerInstalled = true;
+    const isBlockedScript = (node) => {
+      try {
+        return node && node.tagName === 'SCRIPT' && typeof node.src === 'string' && /miniLogin/i.test(node.src);
+      } catch (e) { return false; }
+    };
+    const patchProto = (proto) => {
+      if (!proto || proto.__bfqMiniLoginPatched) return;
+      proto.__bfqMiniLoginPatched = true;
+      if (typeof proto.appendChild === 'function') {
+        const originAppend = proto.appendChild;
+        proto.appendChild = function (child) {
+          if (isBlockedScript(child)) return child;
+          return originAppend.call(this, child);
+        };
+      }
+      if (typeof proto.insertBefore === 'function') {
+        const originInsert = proto.insertBefore;
+        proto.insertBefore = function (child, ref) {
+          if (isBlockedScript(child)) return child;
+          return originInsert.call(this, child, ref);
+        };
+      }
+    };
+    try { patchProto(unsafeWindow.Node?.prototype || (typeof Node !== 'undefined' ? Node.prototype : null)); } catch (e) {}
+  }
+
   // 首页推荐流请求前清理伪造 DedeUserID（不再删 buvid3，避免触发新版首页风控导致登录遮罩死循环）
   let rcmdGuardInstalled = false;
   function installRcmdLoginGuard() {
     if (rcmdGuardInstalled || isBilibiliLoggedIn()) return;
     rcmdGuardInstalled = true;
-    if (!isPlaybackPage()) clearFakeLoginCookie();
+    if (!shouldEnableGuestSessionSpoof()) clearFakeLoginCookie();
     const originFetch = unsafeWindow.fetch?.bind(unsafeWindow);
     if (!originFetch) return;
     unsafeWindow.fetch = function(input, init) {
@@ -243,7 +298,7 @@
         configurable: true
       });
       const s = document.createElement('script');
-      s.textContent = 'window.playurlSSRData = {}';
+      s.textContent = 'try { window.playurlSSRData = {}; } catch (e) {}';
       document.documentElement.appendChild(s);
       document.documentElement.removeChild(s);
     } catch (e) {
@@ -557,7 +612,8 @@
       return data.isPreview !== 1 && data.isPreview !== true
         && data.is_preview !== 1 && data.is_preview !== true
         && data.preview !== 1 && data.preview !== true
-        && data.need_login !== 1 && data.need_login !== true;
+        && data.need_login !== 1 && data.need_login !== true
+        && !isTruncatedPreviewPlayurl(data);
     });
     if (!unrestricted.length) return null;
     return unrestricted.reduce((best, candidate) =>
@@ -948,23 +1004,36 @@
   let _wbiMixinKey = null;
   let _wbiMixinKeyTs = 0;
   let _wbiMixinKeyPromise = null;
+  const WBI_MIXIN_TABLE = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
+  function computeWbiMixinKeyFromUrls(imgUrl, subUrl) {
+    if (!imgUrl || !subUrl) return null;
+    const imgKey = imgUrl.slice(imgUrl.lastIndexOf('/') + 1, imgUrl.lastIndexOf('.'));
+    const subKey = subUrl.slice(subUrl.lastIndexOf('/') + 1, subUrl.lastIndexOf('.'));
+    const originKey = imgKey + subKey;
+    if (originKey.length < 64) return null;
+    return WBI_MIXIN_TABLE.map(n => originKey[n]).join('').slice(0, 32);
+  }
   async function getWbiMixinKey() {
+    // 优先读取 B 站页面缓存进 localStorage 的每日 WBI key（同源零延迟）
+    try {
+      const lsKey = computeWbiMixinKeyFromUrls(localStorage.getItem('wbi_img_url'), localStorage.getItem('wbi_sub_url'));
+      if (lsKey) {
+        _wbiMixinKey = lsKey;
+        _wbiMixinKeyTs = Date.now();
+        return lsKey;
+      }
+    } catch (e) {}
     if (_wbiMixinKey && Date.now() - _wbiMixinKeyTs < 3600e3) return _wbiMixinKey;
     if (_wbiMixinKeyPromise) return _wbiMixinKeyPromise;
     _wbiMixinKeyPromise = (async () => {
-      const navJson = await nativePageFetch('https://api.bilibili.com/x/web-interface/nav', { credentials: 'include' })
+      const navJson = await nativePageFetch('https://api.bilibili.com/x/web-interface/nav', { credentials: 'omit' })
         .then(res => res.json())
         .catch(() => null);
       // 未登录时 nav 返回 code=-101，但 data.wbi_img 仍是有效的 WBI 签名材料。
       const wbiImg = navJson?.data?.wbi_img || null;
-      if (!wbiImg?.img_url || !wbiImg?.sub_url) return null;
-      const { img_url, sub_url } = wbiImg;
-      const imgKey = img_url.slice(img_url.lastIndexOf('/') + 1, img_url.lastIndexOf('.'));
-      const subKey = sub_url.slice(sub_url.lastIndexOf('/') + 1, sub_url.lastIndexOf('.'));
-      const originKey = imgKey + subKey;
-      if (originKey.length < 64) return null;
-      const mixinKeyEncryptTable = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52];
-      _wbiMixinKey = mixinKeyEncryptTable.map(n => originKey[n]).join('').slice(0, 32);
+      const key = computeWbiMixinKeyFromUrls(wbiImg?.img_url, wbiImg?.sub_url);
+      if (!key) return null;
+      _wbiMixinKey = key;
       _wbiMixinKeyTs = Date.now();
       return _wbiMixinKey;
     })();
@@ -1529,10 +1598,32 @@
       params[k] = v;
     }
     params.qn = String(getTargetQn());
+    params.platform = 'pc';
+    params.fnval = '4048';
+    params.fourk = '1';
     if (useTryLook) params.try_look = '1';
     else delete params.try_look;
     const signedQuery = await getWbiQueryString(params);
     return `${url.origin}${url.pathname}?${signedQuery}`;
+  }
+
+  function getExpectedVideoDurationSeconds() {
+    try {
+      const state = unsafeWindow.__INITIAL_STATE__ || {};
+      const pageNum = Math.max(1, Number(new URL(location.href).searchParams.get('p') || 1));
+      const pageDuration = Number(state.videoData?.pages?.[pageNum - 1]?.duration || 0);
+      const videoDuration = Number(state.videoData?.duration || state.epInfo?.duration || 0);
+      return pageDuration || videoDuration || 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function isTruncatedPreviewPlayurl(data) {
+    const expected = getExpectedVideoDurationSeconds();
+    if (expected < 90) return false;
+    const streamDuration = Number(data?.dash?.duration || (data?.timelength ? data.timelength / 1000 : 0) || 0);
+    return streamDuration > 0 && streamDuration <= 65;
   }
 
   function isTrialOnlyPlayurl(json) {
@@ -1541,6 +1632,7 @@
       const data = json.data || {};
       if (data.isPreview === 1 || data.isPreview === true || data.is_preview === 1 || data.is_preview === true || data.preview === 1 || data.preview === true) return true;
       if (data.need_login === 1 || data.need_login === true) return true;
+      if (isTruncatedPreviewPlayurl(data)) return true;
       // 以服务端声明的该视频最高画质为上限，避免无 1080P 的视频反复重试
       const declared = declaredMaxQn(json);
       const target = declared > 0 ? Math.min(getTargetQn(), declared) : getTargetQn();
@@ -1646,6 +1738,8 @@
     const status = baseRes?.status || 200;
     const statusText = baseRes?.statusText || 'OK';
     const headers = new Headers(baseRes?.headers || { 'content-type': 'application/json; charset=utf-8' });
+    headers.delete('content-length');
+    headers.delete('content-encoding');
     if (!headers.has('content-type')) headers.set('content-type', 'application/json; charset=utf-8');
 
     const makeBodyStream = () => new ReadableStream({
@@ -1674,6 +1768,272 @@
     } catch (e) {
       try { return JSON.parse(await res.clone().text()); } catch (e2) { return null; }
     }
+  }
+
+  /* ========== 原生免登录协议护航层（防 1 分钟卡顿 + 原生评论区无样式解锁）========== */
+  function stripReplyDeviceParam(rawUrl) {
+    if (!rawUrl) return undefined;
+    const qIdx = rawUrl.indexOf('?');
+    if (qIdx < 0) return undefined;
+    const params = new URLSearchParams(rawUrl.slice(qIdx + 1));
+    if (!params.has('x-bili-device-req-json')) return undefined;
+    params.delete('x-bili-device-req-json');
+    const qs = params.toString();
+    return qs ? `${rawUrl.slice(0, qIdx)}?${qs}` : rawUrl.slice(0, qIdx);
+  }
+
+  function isNativeReplyRequestUrl(rawUrl) {
+    if (!rawUrl) return false;
+    return rawUrl.includes('/x/v2/reply/wbi/main') || rawUrl.includes('/x/v2/reply/reply');
+  }
+
+  function getGuestMid() {
+    ensureFakeLoginCookie();
+    const num = Number(_fakeDedeUserId);
+    return Number.isFinite(num) && num > 0 ? num : 100000001;
+  }
+
+  function patchGuestNavJsonText(text) {
+    try {
+      const json = JSON.parse(text);
+      if (json?.data?.isLogin === true) return text;
+      const mid = getGuestMid();
+      json.code = 0;
+      json.message = '0';
+      json.data = Object.assign({}, json.data, {
+        isLogin: true,
+        is_login: true,
+        mid,
+        uname: 'bilibili',
+        face: 'https://i0.hdslb.com/bfs/face/member/noface.jpg',
+        email_verified: 1,
+        mobile_verified: 1,
+        money: 0,
+        moral: 70,
+        level_info: { current_level: 6, current_min: 28800, current_exp: 29050, next_exp: '--' },
+        official: { role: 0, title: '', desc: '', type: -1 },
+        officialVerify: { type: -1, desc: '' },
+        vipStatus: 0,
+        vipType: 0
+      });
+      return JSON.stringify(json);
+    } catch (e) {
+      return text;
+    }
+  }
+
+  function patchGuestResponseByUrl(rawUrl, text) {
+    if (!rawUrl || !text) return text;
+    if (rawUrl.includes('/x/web-interface/nav')) {
+      return patchGuestNavJsonText(text);
+    }
+    if (rawUrl.includes('/ogv/player/playview')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.data?.user_status) {
+          json.data.user_status.is_login = true;
+          return JSON.stringify(json);
+        }
+      } catch (e) {}
+      return text;
+    }
+    if (rawUrl.includes('/x/web-interface/relation?')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({
+          code: 0, message: '0', ttl: 1,
+          data: {
+            relation: { mid: 0, attribute: 0, mtime: 0, tag: null, special: 0 },
+            be_relation: { mid: 0, attribute: 0, mtime: 0, tag: null, special: 0 }
+          }
+        });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/x/web-interface/archive/relation')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({
+          code: 0, message: '0', ttl: 1,
+          data: { attention: false, favorite: false, season_fav: false, like: false, dislike: false, coin: 0 }
+        });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/x/space/v2/myinfo')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data?.profile) return text;
+        const mid = getGuestMid();
+        return JSON.stringify({
+          code: 0, message: '0', ttl: 1,
+          data: {
+            profile: {
+              mid, name: 'bilibili', sex: '保密',
+              face: 'https://i0.hdslb.com/bfs/face/member/noface.jpg',
+              sign: '', rank: 10000, level: 6, jointime: 0, moral: 70, silence: 0,
+              email_status: 0, tel_status: 1, identification: 0,
+              vip: { type: 0, status: 0, due_date: 0, vip_pay_type: 0, theme_type: 0, label: { text: '' }, avatar_subscript: 0, nickname_color: '' },
+              official: { role: 0, title: '', desc: '', type: -1 },
+              is_tourist: 0, is_fake_account: 0
+            },
+            level_exp: { current_level: 6, current_min: 28800, current_exp: 29050, next_exp: '--' },
+            coins: 0, following: 0, follower: 0
+          }
+        });
+      } catch (e) { return text; }
+    }
+    return text;
+  }
+
+  function isGuestResponseRewriteUrl(rawUrl) {
+    if (!rawUrl) return false;
+    return rawUrl.includes('/x/web-interface/nav')
+      || rawUrl.includes('/ogv/player/playview')
+      || rawUrl.includes('/x/web-interface/relation?')
+      || rawUrl.includes('/x/web-interface/archive/relation')
+      || rawUrl.includes('/x/space/v2/myinfo');
+  }
+
+  // 假登录态下点击顶栏「退出登录」时清理假 cookie 并跳转真登录页，不阻挡用户自行登录
+  let guestLogoutRedirectInstalled = false;
+  function installGuestLogoutRedirect() {
+    if (guestLogoutRedirectInstalled) return;
+    guestLogoutRedirectInstalled = true;
+    const isLogoutClick = (start) => {
+      let el = start;
+      for (let i = 0; el && i < 6; i++, el = el.parentElement) {
+        const cls = typeof el.className === 'string' ? el.className : '';
+        if (/(^|[\s_-])logout/i.test(cls)) return true;
+        const href = el.getAttribute?.('href') || '';
+        if (/login\/exit/i.test(href)) return true;
+        if ((el.textContent || '').trim() === '退出登录') return true;
+      }
+      return false;
+    };
+    document.addEventListener('click', (e) => {
+      try {
+        if (isBilibiliLoggedIn() || !isLogoutClick(e.target)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation?.();
+        clearFakeLoginCookie();
+        const loginUrl = 'https://passport.bilibili.com/login?gourl=' + encodeURIComponent(location.href);
+        try { (unsafeWindow.top || unsafeWindow).location.href = loginUrl; } catch (err) { location.href = loginUrl; }
+      } catch (err) {}
+    }, true);
+  }
+
+  let guestProtocolLayerInstalled = false;
+  function installGuestProtocolLayer() {
+    if (guestProtocolLayerInstalled || !shouldEnableGuestSessionSpoof()) return;
+    guestProtocolLayerInstalled = true;
+
+    ensureFakeLoginCookie();
+    installGuestLogoutRedirect();
+    // 隐藏假 cookie 访问个别鉴权接口时瞬时闪出的「账号未登录」红 toast
+    addStyle('.van-message.van-message-error{display:none!important}');
+
+    const useNativeReplyUnlock = shouldUseNativeCommentUnlock();
+
+    /* ---- fetch 链 ---- */
+    const originFetch = unsafeWindow.fetch?.bind(unsafeWindow) || nativePageFetch;
+    if (originFetch) {
+      unsafeWindow.fetch = async function (input, init) {
+        const rawUrl = typeof input === 'string' ? input : (input?.url ?? '');
+
+        // 原生评论接口走匿名请求，且子评论去掉 x-bili-device-req-json 以修复翻页
+        if (useNativeReplyUnlock && isNativeReplyRequestUrl(rawUrl)) {
+          const strippedUrl = rawUrl.includes('/x/v2/reply/reply') ? stripReplyDeviceParam(rawUrl) : undefined;
+          if (typeof Request !== 'undefined' && input instanceof Request && !strippedUrl) {
+            return originFetch(new Request(input, { credentials: 'omit' }), init);
+          }
+          const nextInit = { ...(init || {}), credentials: 'omit' };
+          return originFetch(strippedUrl || input, nextInit);
+        }
+
+        if (isGuestResponseRewriteUrl(rawUrl)) {
+          let res;
+          try {
+            res = await originFetch(input, init);
+            const text = await res.clone().text();
+            const patched = patchGuestResponseByUrl(rawUrl, text);
+            if (patched === text) return res;
+            return createReusableJsonResponse(patched, res);
+          } catch (e) {
+            if (res) return res;
+            throw e;
+          }
+        }
+
+        return originFetch(input, init);
+      };
+    }
+
+    /* ---- XHR 链 ---- */
+    const XHR = unsafeWindow.XMLHttpRequest;
+    if (!XHR || XHR.prototype.__bfqGuestPatched) return;
+    XHR.prototype.__bfqGuestPatched = true;
+
+    const originOpen = XHR.prototype.open;
+    const originSend = XHR.prototype.send;
+
+    XHR.prototype.open = function (method, url, ...rest) {
+      let rawUrl = typeof url === 'string' ? url : (url?.url ?? '');
+      if (useNativeReplyUnlock && rawUrl.includes('/x/v2/reply/reply')) {
+        const stripped = stripReplyDeviceParam(rawUrl);
+        if (stripped) rawUrl = stripped;
+      }
+      this.__bfqGuestUrl = rawUrl;
+      return originOpen.call(this, method, rawUrl || url, ...rest);
+    };
+
+    XHR.prototype.send = function (...args) {
+      const rawUrl = this.__bfqGuestUrl || '';
+      if (useNativeReplyUnlock && isNativeReplyRequestUrl(rawUrl)) {
+        try { this.withCredentials = false; } catch (e) {}
+        return originSend.apply(this, args);
+      }
+
+      if (isGuestResponseRewriteUrl(rawUrl)) {
+        try {
+          const xhr = this;
+          let patchedOnce = false;
+          const applyPatch = () => {
+            if (patchedOnce || xhr.readyState !== 4) return;
+            patchedOnce = true;
+            try {
+              const rawValue = xhr.responseType === 'json' ? xhr.response : xhr.responseText;
+              const text = typeof rawValue === 'string' ? rawValue : JSON.stringify(rawValue || {});
+              if (!text) return;
+              const patched = patchGuestResponseByUrl(rawUrl, text);
+              if (patched === text) return;
+              const asJson = (() => { try { return JSON.parse(patched); } catch (e) { return patched; } })();
+              const descriptors = {
+                response: { get: () => xhr.responseType === 'json' ? asJson : patched, configurable: true }
+              };
+              if (xhr.responseType !== 'json') {
+                descriptors.responseText = { get: () => patched, configurable: true };
+              }
+              Object.defineProperties(xhr, descriptors);
+            } catch (e) {}
+          };
+          xhr.addEventListener('readystatechange', applyPatch, true);
+          xhr.addEventListener('load', applyPatch, true);
+          const prevOrsc = xhr.onreadystatechange;
+          xhr.onreadystatechange = function (...a) {
+            applyPatch();
+            if (typeof prevOrsc === 'function') return prevOrsc.apply(this, a);
+          };
+          const prevOnload = xhr.onload;
+          xhr.onload = function (...a) {
+            applyPatch();
+            if (typeof prevOnload === 'function') return prevOnload.apply(this, a);
+          };
+        } catch (e) {}
+      }
+
+      return originSend.apply(this, args);
+    };
   }
 
   function installPlayurlUnlock() {
@@ -2621,6 +2981,11 @@
     if (!options.enableCommentUnlock) return;
     if (!isCommentDetailPage()) return;
     if (isBilibiliLoggedIn()) return;
+    // 默认走原生评论区协议解锁，不替换 DOM、不修改 B 站官方评论样式；仅在开启分页视图或试用模式兼容时才自绘
+    if (shouldUseNativeCommentUnlock()) {
+      console.log('[评论模块] 已启用原生评论区解锁（保持官方样式）');
+      return;
+    }
 
     const target = await resolveCommentTarget();
     if (!target?.oid) {
@@ -2822,7 +3187,9 @@
 
   /* ========== 1. 主模块安装 ========== */
 
+  installMiniLoginScriptBlocker();
   installRcmdLoginGuard();
+  installGuestProtocolLayer();
   installLiveAreaUnlock();
   installPlayurlUnlock();
   installAlwaysQualityGuard();
@@ -2985,6 +3352,7 @@
     node.querySelectorAll?.(`${LOGIN_MASK_SELECTOR},${LOGIN_POPUP_SELECTOR},${PLAYER_LOGIN_SELECTOR}`)?.forEach((el) => {
       if (isInHeader(el)) return;
       if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry')) return;
+      if (!options.enableProtocolUnlock && el.matches?.('.bpx-player-toast-confirm-login')) return;
       hideElement(el);
     });
     // 类名模糊匹配与播放 1 分钟“登录可完整播放”弹窗兜底
@@ -3110,6 +3478,21 @@
     };
     document.addEventListener('pointerdown', unmuteOnGesture, { capture: true, passive: true });
     document.addEventListener('keydown', unmuteOnGesture, { capture: true, passive: true });
+
+    // 原型级受控拦截：仅保护当前守护的 currentMedia，防止播放器 60 秒时绕过实例 media.pause 直接调用原型 pause 卡停视频
+    try {
+      const mediaProto = (unsafeWindow.HTMLMediaElement || HTMLMediaElement).prototype;
+      if (mediaProto && typeof mediaProto.pause === 'function' && !mediaProto.__bfqPauseProtoPatched) {
+        mediaProto.__bfqPauseProtoPatched = true;
+        const originProtoPause = mediaProto.pause;
+        mediaProto.pause = function () {
+          if (this === currentMedia && hasPlaybackStarted && !isAtMediaEnd(this) && !canPauseNow()) {
+            return;
+          }
+          return originProtoPause.apply(this, arguments);
+        };
+      }
+    } catch (e) {}
 
     const bindMediaGuard = (media) => {
       if (!media || media.dataset.bfqPauseGuardBound) return;
@@ -3451,19 +3834,19 @@
 :fullscreen #bfq-speed-control,:-webkit-full-screen #bfq-speed-control{display:none!important}
 #bfq-speed-btn .bfq-speed-label{font-weight:600;letter-spacing:.5px}
 #bfq-speed-btn .bfq-speed-chev{font-size:10px;opacity:.7;margin-left:2px}
-.bfq-speed-pop{position:absolute;bottom:calc(100% + 8px);right:0;z-index:1001;min-width:210px;padding:8px 0;background:#fff;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.25);font-family:sans-serif;display:none}
+.bfq-speed-pop{position:absolute;bottom:calc(100% + 8px);right:0;z-index:1001;min-width:220px;padding:8px 0;background:#fff;color:#18191c;text-align:left;line-height:1.4;font-weight:400;text-shadow:none;border-radius:10px;box-shadow:0 6px 24px rgba(0,0,0,.25);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;display:none}
 .bfq-speed-pop.show{display:block}
-.bfq-speed-pop .bfq-row{padding:8px 14px;font-size:14px;color:#333;cursor:pointer;display:flex;justify-content:space-between;align-items:center}
+.bfq-speed-pop .bfq-row{padding:8px 14px;font-size:14px;color:#18191c;cursor:pointer;display:flex;justify-content:space-between;align-items:center}
 .bfq-speed-pop .bfq-row:hover{background:#f4f5f7}
 .bfq-speed-pop .bfq-row.active{color:#00aeec;font-weight:700}
 .bfq-speed-pop .bfq-row.active::after{content:'✓';color:#00aeec}
 .bfq-speed-pop .bfq-divider{height:1px;background:#eee;margin:4px 0}
 .bfq-speed-pop .bfq-custom{padding:8px 14px}
-.bfq-speed-pop .bfq-custom-label{font-size:12px;color:#666;margin-bottom:6px}
-.bfq-speed-pop .bfq-custom-row{display:flex;gap:6px}
-.bfq-speed-pop .bfq-custom-row input{flex:1;width:60px;padding:4px 8px;border:1px solid #ddd;border-radius:6px;font-size:13px;outline:none}
+.bfq-speed-pop .bfq-custom-label{font-size:12px;line-height:1.4;color:#555;margin-bottom:6px;text-align:left}
+.bfq-speed-pop .bfq-custom-row{display:flex;align-items:center;gap:6px}
+.bfq-speed-pop .bfq-custom-row input{flex:1;min-width:0;width:64px;height:28px;line-height:20px;padding:4px 8px;box-sizing:border-box;border:1px solid #d0d5dd;border-radius:6px;font-size:13px;font-weight:600;color:#18191c!important;background:#fff!important;-webkit-text-fill-color:#18191c!important;caret-color:#18191c!important;text-align:left;outline:none}
 .bfq-speed-pop .bfq-custom-row input:focus{border-color:#00aeec}
-.bfq-speed-pop .bfq-custom-row button{padding:4px 10px;background:#00aeec;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:12px}
+.bfq-speed-pop .bfq-custom-row button{flex-shrink:0;height:28px;line-height:20px;padding:4px 10px;background:#00aeec;color:#fff!important;border:none;border-radius:6px;cursor:pointer;font-size:12px;white-space:nowrap}
 .bfq-speed-pop .bfq-custom-row button:hover{background:#0098d1}
 .bfq-speed-pop .bfq-toggle{padding:8px 14px;font-size:12px;color:#666;border-top:1px solid #eee;display:flex;justify-content:space-between;align-items:center;cursor:pointer}
 .bfq-speed-pop .bfq-toggle:hover{background:#f4f5f7}
@@ -3902,12 +4285,12 @@
     GM_registerMenuCommand('🎬 画质设置', openPanel);
     const panelStyle = `
 #qp-panel{position:fixed;inset:0;z-index:999999;display:none;place-items:center;background:rgba(0,0,0,.6);backdrop-filter:blur(2px)}
-.qp-wrapper{width:90%;max-width:420px;padding:20px;background:#fff;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,.3);display:flex;flex-direction:column;gap:16px;font-size:14px;font-family:sans-serif}
-.qp-title{margin:0 0 8px;font-size:22px;font-weight:600;color:#333;border-bottom:2px solid #00aeec;padding-bottom:8px}
-.qp-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0}
-.qp-label{color:#555;font-weight:500}
-select{padding:6px 10px;border:1px solid #ddd;border-radius:6px;background:#fff;cursor:pointer;transition:border-color .2s}
-select:hover{border-color:#00aeec}
+#qp-panel .qp-wrapper{width:90%;max-width:420px;padding:20px;background:#fff;color:#18191c;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,.3);display:flex;flex-direction:column;gap:16px;font-size:14px;font-family:sans-serif}
+#qp-panel .qp-title{margin:0 0 8px;font-size:22px;font-weight:600;color:#333;border-bottom:2px solid #00aeec;padding-bottom:8px}
+#qp-panel .qp-row{display:flex;justify-content:space-between;align-items:center;padding:8px 0}
+#qp-panel .qp-label{color:#555;font-weight:500}
+#qp-panel select{padding:6px 10px;border:1px solid #ddd;border-radius:6px;background:#fff;color:#18191c;cursor:pointer;transition:border-color .2s}
+#qp-panel select:hover{border-color:#00aeec}
 .switch{cursor:pointer;display:inline-block;width:44px;height:24px;background:#ccc;border-radius:12px;position:relative;transition:background .3s}
 .switch[data-status='on']{background:#00aeec}
 .switch:after{content:'';position:absolute;top:3px;left:3px;width:18px;height:18px;background:#fff;border-radius:50%;transition:left .3s;box-shadow:0 1px 3px rgba(0,0,0,.2)}
@@ -3947,11 +4330,11 @@ select:hover{border-color:#00aeec}
       <div class="qp-section-divider"></div>
       <div class="qp-title">💬 评论设置</div>
       <div class="qp-row">
-        <span class="qp-label">解锁全部评论</span>
+        <span class="qp-label">解锁全部评论（保持官方样式）</span>
         <span class="switch" data-key="enableCommentUnlock" data-status="${options.enableCommentUnlock ? 'on' : 'off'}"></span>
       </div>
       <div class="qp-row">
-        <span class="qp-label">分页加载评论</span>
+        <span class="qp-label">分页加载评论（切换为分页视图）</span>
         <span class="switch" data-key="enableReplyPagination" data-status="${options.enableReplyPagination ? 'on' : 'off'}"></span>
       </div>
       <div class="qp-section-divider"></div>
