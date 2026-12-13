@@ -4,10 +4,10 @@
 
 **高画质、完整只读评论与播放器增强，一份脚本集中解决。**
 
-[![Version](https://img.shields.io/badge/version-5.0.0--alpha.10-f59e0b?style=for-the-badge)](#更新日志)
+[![Version](https://img.shields.io/badge/version-5.0.0--alpha.11-f59e0b?style=for-the-badge)](#更新日志)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=for-the-badge)](https://www.gnu.org/licenses/gpl-3.0)
 [![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-安装-f97316?style=for-the-badge)](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B)
-[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.10-f59e0b?style=for-the-badge)](#安装)
+[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.11-f59e0b?style=for-the-badge)](#安装)
 
 在未登录状态下解锁视频画质与只读评论，并提供倍速、前进后退、长按临时加速、自动暂停防护和直播分区加载兜底。登录后继续保留通用播放器控制。
 
@@ -16,7 +16,7 @@
 </div>
 
 > [!TIP]
-> 当前源码版本为 `5.0.0-alpha.10`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
+> 当前源码版本为 `5.0.0-alpha.11`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
 
 ## 主要功能
 
@@ -35,13 +35,13 @@
 | 渠道 | 安装地址 | 说明 |
 |---|---|---|
 | Greasy Fork | [安装稳定发布版](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B) | 使用平台更新机制 |
-| jsDelivr | [安装 v5.0.0-alpha.10](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.10/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.10` |
+| jsDelivr | [安装 v5.0.0-alpha.11](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.11/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.11` |
 | GitHub | [查看源码](https://github.com/zhikanyeye/Bilibili-Freeview) | 查看代码、提交记录与 Issues |
 
 安装后打开支持的 B 站页面即可运行。画质、评论、直播和防登录功能建议在未登录窗口中测试。
 
 > [!IMPORTANT]
-> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.10`，可避免分支后续变化影响当前安装内容。
+> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.11`，可避免分支后续变化影响当前安装内容。
 
 ## 快速使用
 
@@ -167,6 +167,12 @@
 ## 更新日志
 
 以下内容记录各版本当时的行为。当前功能、入口和限制以前文说明为准。
+
+### v5.0.0-alpha.11 (2026-12-14)
+
+- 首页同步启用模拟登录并补全顶栏/面板 `-101` 接口兜底，推荐流（`top/feed/rcmd`）自动走匿名请求且不删 `buvid3`，根治返回首页时出现暗色登录遮罩的问题。
+- 识别番剧播放地址（`/bangumi/play/ep...` 与 `ss...`）及 `/ogv/player/playview` 的 `data.video_info` 数据，番剧不再误调 UGC 重签，低画质或无 1080P 视频自动封顶到最高可播档并加入卡低档退避机制，避免画质无限重试。
+- 屏蔽 B 站首页「检测到您的页面展示可能受到浏览器插件影响」提示条（预写当日 `IS_SHOW_TIP_TD` 已关闭标记并附加 `.adblock-tips` 隐藏样式，不影响广告拦截器）。
 
 ### v5.0.0-alpha.10 (2026-12-14)
 

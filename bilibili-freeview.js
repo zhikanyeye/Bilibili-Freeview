@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.10
+// @version      5.0.0-alpha.11
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -167,10 +167,10 @@
   }
 
   function shouldEnableGuestSessionSpoof() {
-    if (isBilibiliLoggedIn() || isHomePage() || isRealAuthRequiredPage()) return false;
+    if (isBilibiliLoggedIn() || isRealAuthRequiredPage()) return false;
     // 播放页显式关闭协议解锁（进入客户端试用模式）时不伪造登录态，避免隐藏试用按钮
     if (isPlaybackPage()) return !!options.enableProtocolUnlock;
-    // 直播、搜索、番剧/影视频道、动态/Opus、专栏、空间等板块默认模拟普通登录用户态
+    // 首页、直播、搜索、番剧/影视频道、动态/Opus、专栏、空间等板块默认模拟普通登录用户态
     return !!options.enableProtocolUnlock || shouldUseNativeCommentUnlock();
   }
 
@@ -280,7 +280,26 @@
     try { patchProto(unsafeWindow.Node?.prototype || (typeof Node !== 'undefined' ? Node.prototype : null)); } catch (e) {}
   }
 
-  // 首页推荐流请求前清理伪造 DedeUserID（不再删 buvid3，避免触发新版首页风控导致登录遮罩死循环）
+  function isAnonymousFeedUrl(rawUrl) {
+    if (!rawUrl) return false;
+    return rawUrl.includes('top/feed/rcmd') || rawUrl.includes('index/top/rcmd');
+  }
+
+  // 屏蔽 B 站首页「检测到您的页面展示可能受到浏览器插件影响」提示条（预写当日已关闭标记 + CSS 兜底，不影响广告拦截器）
+  function suppressAdblockTips() {
+    try {
+      const host = location.hostname.toLowerCase();
+      if (host !== 'www.bilibili.com' && host !== 'bilibili.com') return;
+      const now = new Date();
+      const todayKey = `${now.getFullYear()}${now.getMonth() + 1}${now.getDate()}_1`;
+      if (localStorage.getItem('IS_SHOW_TIP_TD') !== todayKey) {
+        localStorage.setItem('IS_SHOW_TIP_TD', todayKey);
+      }
+      addStyle('.adblock-tips{display:none!important}');
+    } catch (e) {}
+  }
+
+  // 首页推荐流匿名化（模拟登录态下不清理 fake DedeUserID、也不删 buvid3，改为 omit 凭证避免触发风控与遮罩）
   let rcmdGuardInstalled = false;
   function installRcmdLoginGuard() {
     if (rcmdGuardInstalled || isBilibiliLoggedIn()) return;
@@ -290,7 +309,13 @@
     if (!originFetch) return;
     unsafeWindow.fetch = function(input, init) {
       const rawUrl = typeof input === 'string' ? input : (input?.url ?? '');
-      if (rawUrl && rawUrl.includes('top/feed/rcmd')) {
+      if (rawUrl && isAnonymousFeedUrl(rawUrl)) {
+        if (shouldEnableGuestSessionSpoof()) {
+          if (typeof Request !== 'undefined' && input instanceof Request) {
+            return originFetch(new Request(input, { credentials: 'omit' }), init);
+          }
+          return originFetch(input, { ...(init || {}), credentials: 'omit' });
+        }
         clearFakeLoginCookie();
       }
       return originFetch(input, init);
@@ -302,17 +327,26 @@
   let _videoMaxQn = 0;
   let _actualPlayurlMaxQn = 0;
   let _refetchFailStreak = 0;
+  let _dropWatchCapQn = 0;
+  let _dropWatchLastCur = 0;
+  let _dropWatchStuckStreak = 0;
   let _playinfoWriteAllow = false;
   let _playinfoKey = ''; // aid_cid，避免 SPA 切视频串流
   let _videoGeneration = 0;
   let _forceQualityTimer = null;
+  function resetQualityCapState() {
+    _videoMaxQn = 0;
+    _actualPlayurlMaxQn = 0;
+    _refetchFailStreak = 0;
+    _dropWatchCapQn = 0;
+    _dropWatchLastCur = 0;
+    _dropWatchStuckStreak = 0;
+  }
   function clearPlayinfoSSR() {
     try {
       _playinfoCache = null;
       _playinfoKey = '';
-      _videoMaxQn = 0;
-      _actualPlayurlMaxQn = 0;
-      _refetchFailStreak = 0;
+      resetQualityCapState();
       Object.defineProperty(unsafeWindow, '__playinfo__', {
         get: () => _playinfoCache,
         set: (v) => { if (_playinfoWriteAllow) _playinfoCache = v; },
@@ -357,12 +391,20 @@
     }
   }
 
+  function getUrlBangumiId() {
+    try {
+      return location.pathname.match(/\/bangumi\/play\/((?:ep|ss)\d+)/i)?.[1] || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   function getVideoIdsFromState() {
     try {
       const state = unsafeWindow.__INITIAL_STATE__ || {};
-      const aid = String(state.aid || state.videoData?.aid || state.videoData?.id || '');
-      const cid = String(state.cid || state.videoData?.cid || state.player?.cid || state.videoData?.pages?.[0]?.cid || '');
-      const bvid = String(state.bvid || state.videoData?.bvid || '');
+      const aid = String(state.aid || state.videoData?.aid || state.videoData?.id || state.epInfo?.aid || '');
+      const cid = String(state.cid || state.videoData?.cid || state.player?.cid || state.epInfo?.cid || state.videoData?.pages?.[0]?.cid || '');
+      const bvid = String(state.bvid || state.videoData?.bvid || state.epInfo?.bvid || '');
       return { aid, cid, bvid };
     } catch (e) {
       return { aid: '', cid: '', bvid: getUrlBvid() };
@@ -372,10 +414,14 @@
   function getCurrentVideoKey() {
     try {
       const { aid, cid, bvid } = getVideoIdsFromState();
+      const urlBangumiId = getUrlBangumiId();
+      if (urlBangumiId) return `${urlBangumiId}_${cid}`;
       const urlBvid = getUrlBvid();
       if (aid || bvid || urlBvid || cid) return `${urlBvid || bvid || aid}_${cid}`;
     } catch (e) {}
     try {
+      const bgm = getUrlBangumiId();
+      if (bgm) return `${bgm}_`;
       const bv = getUrlBvid();
       return bv ? `${bv}_` : location.pathname;
     } catch (e) {
@@ -554,8 +600,20 @@
     try {
       const supported = player?.getSupportedQualityList?.();
       if (!Array.isArray(supported)) return [];
-      return supported.map(item => Number(item && typeof item === 'object'
-        ? (item.quality ?? item.qn ?? item.value) : item)).filter(value => Number.isFinite(value) && value > 0);
+      const toNum = (item) => Number(item && typeof item === 'object'
+        ? (item.quality ?? item.qn ?? item.value) : item);
+      const filterNeedLogin = !!options.enableProtocolUnlock || PAGE_RE.bangumi.test(location.href);
+      const unlocked = supported
+        .filter((item) => {
+          if (!item || typeof item !== 'object') return true;
+          if (item.need_vip || item.needVip) return false;
+          if (filterNeedLogin && (item.need_login || item.needLogin)) return false;
+          return true;
+        })
+        .map(toNum)
+        .filter(value => Number.isFinite(value) && value > 0);
+      if (unlocked.length) return unlocked;
+      return supported.map(toNum).filter(value => Number.isFinite(value) && value > 0);
     } catch (e) { return []; }
   }
 
@@ -606,16 +664,18 @@
       if (generation !== _videoGeneration) return;
       const cur = getCurrentPlayerQuality(unsafeWindow.player);
       if (cur != null && cur >= getEffectiveTargetQn()) return;
-      forcePlayerTargetQuality('retry-' + n);
+      const switched = forcePlayerTargetQuality('retry-' + n);
+      if (!switched && cur != null) return;
       n += 1;
       if (n < times) _forceQualityTimer = setTimeout(tick, gap);
     };
     _forceQualityTimer = setTimeout(tick, 120);
   }
 
-  // 兼容普通视频 (json.data) 与番剧/影视 PGC (json.result.video_info / json.result)
+  // 兼容普通视频 (json.data) 与番剧/影视 PGC/OGV (json.data.video_info / json.result.video_info / json.result)
   function getPlayurlPayload(json) {
     if (!json || typeof json !== 'object') return null;
+    if (json.data?.video_info && typeof json.data.video_info === 'object') return json.data.video_info;
     if (json.data && typeof json.data === 'object') return json.data;
     if (json.result?.video_info && typeof json.result.video_info === 'object') return json.result.video_info;
     if (json.result && typeof json.result === 'object') return json.result;
@@ -652,7 +712,7 @@
   }
 
   async function proactiveRefetchPlayurl(reason = 'spa', forcedIds = null, generation = _videoGeneration) {
-    if (!options.enableProtocolUnlock || isBilibiliLoggedIn()) return false;
+    if (!options.enableProtocolUnlock || isBilibiliLoggedIn() || PAGE_RE.bangumi.test(location.href)) return false;
     try {
       ensureFakeLoginCookie();
       patchPlayerProfileQuality();
@@ -797,9 +857,7 @@
     }
     _playinfoCache = null;
     _playinfoKey = '';
-    _videoMaxQn = 0;
-    _actualPlayurlMaxQn = 0;
-    _refetchFailStreak = 0;
+    resetQualityCapState();
     ensureFakeLoginCookie();
     patchPlayerProfileQuality();
     try {
@@ -818,12 +876,14 @@
       try { unsafeWindow.__playinfo__ = null; } catch (e2) {}
     }
 
-    // 等待 state 对齐后再重签，避免用旧 aid/cid 抢跑；若已达标则不再重复重签
+    // 等待 state 对齐后再重签，避免用旧 aid/cid 抢跑；番剧走自身 PGC/OGV 接口不触发 UGC 重签
     const run = async (tag) => {
       if (token !== _spaResetToken) return;
       const cur = getCurrentPlayerQuality(unsafeWindow.player);
       if (cur != null && cur >= getEffectiveTargetQn() && _actualPlayurlMaxQn >= getEffectiveTargetQn()) return;
-      await proactiveRefetchPlayurl(tag, null, generation);
+      if (!PAGE_RE.bangumi.test(location.href)) {
+        await proactiveRefetchPlayurl(tag, null, generation);
+      }
       if (token !== _spaResetToken) return;
       scheduleForceQuality(4, 450);
     };
@@ -929,13 +989,33 @@
           const stuckLow = cur < target;
           const menuHasTarget = Array.isArray(supported) && supported.includes(target);
 
-          if (stuckLow) {
-            forcePlayerTargetQuality(menuHasTarget ? 'drop-exact' : 'drop-watch');
-            // 持续卡低档时主动重签 playurl（节流，且避免服务端已封顶时无限重签）
-            if (_refetchFailStreak < 2 && Date.now() - lastRefetchAt > 5000 && options.enableProtocolUnlock) {
-              lastRefetchAt = Date.now();
-              proactiveRefetchPlayurl('drop-stuck');
-            }
+          if (!stuckLow) {
+            _dropWatchLastCur = cur;
+            _dropWatchStuckStreak = 0;
+            return;
+          }
+
+          // 若连续切换后画质仍停留在同一低档（如番剧/低清源无更高可播流），自动封顶至当前最高档并停止重试
+          if (_dropWatchLastCur === cur) {
+            _dropWatchStuckStreak += 1;
+          } else {
+            _dropWatchLastCur = cur;
+            _dropWatchStuckStreak = 1;
+          }
+          if (_dropWatchStuckStreak >= 3) {
+            _dropWatchCapQn = cur;
+            return;
+          }
+
+          const switched = forcePlayerTargetQuality(menuHasTarget ? 'drop-exact' : 'drop-watch');
+          if (!switched) {
+            _dropWatchCapQn = cur;
+            return;
+          }
+          // 持续卡低档时主动重签 playurl（番剧不走 UGC playurl，且避免服务端已封顶时无限重签）
+          if (!PAGE_RE.bangumi.test(location.href) && _refetchFailStreak < 2 && Date.now() - lastRefetchAt > 5000 && options.enableProtocolUnlock) {
+            lastRefetchAt = Date.now();
+            proactiveRefetchPlayurl('drop-stuck');
           }
         } catch (e) {}
       }, CONFIG.RE_UNLOCK_INTERVAL);
@@ -989,7 +1069,7 @@
           const cur = getCurrentPlayerQuality(unsafeWindow.player);
           if (cur != null && cur >= target) return;
           scheduleForceQuality(3, 500);
-          if (options.enableProtocolUnlock && _refetchFailStreak < 2) {
+          if (!PAGE_RE.bangumi.test(location.href) && options.enableProtocolUnlock && _refetchFailStreak < 2) {
             if (cur != null && cur < target && Date.now() - lastRefetchAt > 5000) {
               lastRefetchAt = Date.now();
               proactiveRefetchPlayurl('media-event');
@@ -1526,14 +1606,35 @@
   const PROTOCOL_UNLOCK_TARGET_QN = 80;
   let playurlUnlockInstalled = false;
 
+  function recordPlayurlQualityCaps(json, isNewKey = false, strictActual = false) {
+    const declared = declaredMaxQn(json);
+    const actual = maxQnOfPlayurl(json);
+    const effectiveDeclared = (strictActual || PAGE_RE.bangumi.test(location.href)) && actual > 0
+      ? (declared > 0 ? Math.min(declared, actual) : actual)
+      : declared;
+    if (isNewKey) {
+      _dropWatchCapQn = 0;
+      _dropWatchLastCur = 0;
+      _dropWatchStuckStreak = 0;
+    }
+    if (effectiveDeclared > 0) {
+      _videoMaxQn = isNewKey ? effectiveDeclared : Math.max(_videoMaxQn, effectiveDeclared);
+    } else if (isNewKey) {
+      _videoMaxQn = 0;
+    }
+    if (actual > 0) {
+      _actualPlayurlMaxQn = isNewKey ? actual : Math.max(_actualPlayurlMaxQn, actual);
+    } else if (isNewKey) {
+      _actualPlayurlMaxQn = 0;
+    }
+    return { declared: effectiveDeclared, actual };
+  }
+
   function writePlayinfo(json, requestKey = '', generation = _videoGeneration, pushToPlayer = false) {
     try {
       if (!json || json.code !== 0 || generation !== _videoGeneration) return false;
       const isNewKey = !!(requestKey && requestKey !== _playinfoKey);
-      const declared = declaredMaxQn(json);
-      const actual = maxQnOfPlayurl(json);
-      _videoMaxQn = isNewKey ? declared : Math.max(_videoMaxQn, declared);
-      _actualPlayurlMaxQn = isNewKey ? actual : Math.max(_actualPlayurlMaxQn, actual);
+      const { actual } = recordPlayurlQualityCaps(json, isNewKey, PAGE_RE.bangumi.test(location.href));
       const desired = _videoMaxQn > 0 ? Math.min(getTargetQn(), _videoMaxQn) : getTargetQn();
       if (actual > 0 && actual < desired) {
         _refetchFailStreak += 1;
@@ -1590,14 +1691,19 @@
     return map[options.preferQuality] || PROTOCOL_UNLOCK_TARGET_QN;
   }
 
-  // 服务端声明的该视频最高画质（取 support_formats / accept_quality，未登录锁档的高清档也会被列出）
+  // 服务端声明的该视频最高可用画质（优先排除未登录不可播的 need_vip 档，避免无 1080P/会员档反复重试）
   function declaredMaxQn(json) {
     try {
       const d = getPlayurlPayload(json);
       if (!d) return 0;
       const list = [];
-      if (Array.isArray(d.support_formats)) d.support_formats.forEach(f => f && f.quality && list.push(f.quality));
-      if (Array.isArray(d.accept_quality)) list.push(...d.accept_quality);
+      if (Array.isArray(d.support_formats) && d.support_formats.length) {
+        const nonVip = d.support_formats.filter(f => f && f.quality && !f.need_vip);
+        const source = nonVip.length ? nonVip : d.support_formats;
+        source.forEach(f => f && f.quality && list.push(f.quality));
+      } else if (Array.isArray(d.accept_quality)) {
+        list.push(...d.accept_quality);
+      }
       if (!list.length && d.quality) list.push(d.quality);
       return list.length ? Math.max(...list) : 0;
     } catch (e) {
@@ -1605,7 +1711,7 @@
     }
   }
 
-  // 视频本身没有目标画质（如最高仅 720P/360P）或多次重签仍达不到更高档时，不再反复尝试切换/重试
+  // 视频本身没有目标画质（如最高仅 720P/480P/360P）或多次重签/切换仍达不到更高档时，不再反复尝试切换/重试
   function getEffectiveTargetQn(player = unsafeWindow.player) {
     let target = getTargetQn();
     if (_videoMaxQn > 0) {
@@ -1617,6 +1723,9 @@
     if (_refetchFailStreak >= 2 && _actualPlayurlMaxQn > 0) {
       target = Math.min(target, _actualPlayurlMaxQn);
     }
+    if (_dropWatchCapQn > 0) {
+      target = Math.min(target, _dropWatchCapQn);
+    }
     return target;
   }
 
@@ -1627,7 +1736,8 @@
       if (k === 'w_rid' || k === 'wts') continue;
       params[k] = v;
     }
-    params.qn = String(getTargetQn());
+    const reqQn = _videoMaxQn > 0 ? Math.min(getTargetQn(), _videoMaxQn) : getTargetQn();
+    params.qn = String(reqQn);
     params.platform = 'pc';
     params.fnval = '4048';
     params.fourk = '1';
@@ -1642,7 +1752,9 @@
       const state = unsafeWindow.__INITIAL_STATE__ || {};
       const pageNum = Math.max(1, Number(new URL(location.href).searchParams.get('p') || 1));
       const pageDuration = Number(state.videoData?.pages?.[pageNum - 1]?.duration || 0);
-      const videoDuration = Number(state.videoData?.duration || state.epInfo?.duration || 0);
+      const rawEpDuration = Number(state.epInfo?.duration || 0);
+      const epDuration = rawEpDuration > 36000 ? Math.round(rawEpDuration / 1000) : rawEpDuration;
+      const videoDuration = Number(state.videoData?.duration || epDuration || 0);
       return pageDuration || videoDuration || 0;
     } catch (e) {
       return 0;
@@ -1971,8 +2083,56 @@
 
   function patchGuestResponseByUrl(rawUrl, text) {
     if (!rawUrl || !text) return text;
-    if (rawUrl.includes('/x/web-interface/nav')) {
+    if (rawUrl.includes('/x/web-interface/nav/stat')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({ code: 0, message: '0', ttl: 1, data: { following: 0, follower: 0, dynamic_count: 0 } });
+      } catch (e) { return text; }
+    }
+    if (/\/x\/web-interface\/nav(?:[?#]|$)/.test(rawUrl)) {
       return patchGuestNavJsonText(text);
+    }
+    if (rawUrl.includes('/x/msgfeed/unread')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({ code: 0, message: '0', ttl: 1, data: { at: 0, chat: 0, like: 0, reply: 0, sys_msg: 0, up: 0 } });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/x/web-interface/history/cursor')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({
+          code: 0, message: '0', ttl: 1,
+          data: { cursor: { max: 0, view_at: 0, business: '', ps: 20 }, tab: [], list: [] }
+        });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/x/v3/fav/folder/created/list-all')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({ code: 0, message: '0', ttl: 1, data: { count: 0, list: [] } });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/x/polymer/web-dynamic/v1/feed/all/update')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({ code: 0, message: '0', ttl: 1, data: { update_num: 0 } });
+      } catch (e) { return text; }
+    }
+    if (rawUrl.includes('/x/polymer/web-dynamic/v1/feed/nav')) {
+      try {
+        const json = JSON.parse(text);
+        if (json?.code === 0 && json?.data) return text;
+        return JSON.stringify({
+          code: 0, message: '0', ttl: 1,
+          data: { has_more: false, items: [], offset: '', update_baseline: '', update_num: 0 }
+        });
+      } catch (e) { return text; }
     }
     if (rawUrl.includes('/ogv/player/playview')) {
       try {
@@ -1988,6 +2148,11 @@
         }
         if (json?.data?.video_info) {
           json.data.video_info.need_login = 0;
+          const reqKey = getPlayurlRequestKey(rawUrl);
+          const isNewKey = !!(reqKey && reqKey !== _playinfoKey);
+          recordPlayurlQualityCaps(json, isNewKey, true);
+          if (reqKey) _playinfoKey = reqKey;
+          if (hasPlayableMedia(json)) normalizePlayurlQuality(json);
         }
         return JSON.stringify(json);
       } catch (e) {}
@@ -2134,6 +2299,11 @@
   function isGuestResponseRewriteUrl(rawUrl) {
     if (!rawUrl) return false;
     return rawUrl.includes('/x/web-interface/nav')
+      || rawUrl.includes('/x/msgfeed/unread')
+      || rawUrl.includes('/x/web-interface/history/cursor')
+      || rawUrl.includes('/x/v3/fav/folder/created/list-all')
+      || rawUrl.includes('/x/polymer/web-dynamic/v1/feed/all/update')
+      || rawUrl.includes('/x/polymer/web-dynamic/v1/feed/nav')
       || rawUrl.includes('/ogv/player/playview')
       || rawUrl.includes('/pgc/view/web/season/user/status')
       || rawUrl.includes('/xlive/web-ucenter/user/get_user_info')
@@ -2203,6 +2373,15 @@
           }
         }
 
+        // 首页推荐流走匿名请求，避免携带无签名伪造 DedeUserID 触发异常或遮罩
+        if (isAnonymousFeedUrl(rawUrl)) {
+          if (typeof Request !== 'undefined' && input instanceof Request) {
+            return originFetch(new Request(input, { credentials: 'omit' }), init);
+          }
+          const nextInit = { ...(init || {}), credentials: 'omit' };
+          return originFetch(input, nextInit);
+        }
+
         // 原生评论接口走匿名请求，且子评论去掉 x-bili-device-req-json 以修复翻页
         if (useNativeReplyUnlock && isNativeReplyRequestUrl(rawUrl)) {
           const strippedUrl = rawUrl.includes('/x/v2/reply/reply') ? stripReplyDeviceParam(rawUrl) : undefined;
@@ -2258,6 +2437,10 @@
 
     XHR.prototype.send = function (...args) {
       const rawUrl = this.__bfqGuestUrl || '';
+      if (isAnonymousFeedUrl(rawUrl)) {
+        try { this.withCredentials = false; } catch (e) {}
+        return originSend.apply(this, args);
+      }
       if (useNativeReplyUnlock && isNativeReplyRequestUrl(rawUrl)) {
         try { this.withCredentials = false; } catch (e) {}
         return originSend.apply(this, args);
@@ -2411,9 +2594,7 @@
           if (reqKey && _playinfoKey && reqKey !== _playinfoKey) {
             _playinfoCache = null;
             _playinfoKey = '';
-            _videoMaxQn = 0;
-            _actualPlayurlMaxQn = 0;
-            _refetchFailStreak = 0;
+            resetQualityCapState();
           }
           ensureFakeLoginCookie();
           patchPlayerProfileQuality();
@@ -2521,9 +2702,7 @@
           if (reqKey && _playinfoKey && reqKey !== _playinfoKey) {
             _playinfoCache = null;
             _playinfoKey = '';
-            _videoMaxQn = 0;
-            _actualPlayurlMaxQn = 0;
-            _refetchFailStreak = 0;
+            resetQualityCapState();
           }
           ensureFakeLoginCookie();
           patchPlayerProfileQuality();
@@ -3572,6 +3751,7 @@
 
   /* ========== 1. 主模块安装 ========== */
 
+  suppressAdblockTips();
   installMiniLoginScriptBlocker();
   installRcmdLoginGuard();
   installGuestProtocolLayer();
@@ -4913,6 +5093,9 @@
         el.onchange = e => {
           const value = e.target.value;
           options.preferQuality = value;
+          _dropWatchCapQn = 0;
+          _dropWatchLastCur = 0;
+          _dropWatchStuckStreak = 0;
           GM_setValue(el.dataset.key, value);
         };
       } else {
