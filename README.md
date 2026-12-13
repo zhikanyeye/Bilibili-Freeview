@@ -4,10 +4,10 @@
 
 **高画质、完整只读评论与播放器增强，一份脚本集中解决。**
 
-[![Version](https://img.shields.io/badge/version-5.0.0--alpha.11-f59e0b?style=for-the-badge)](#更新日志)
+[![Version](https://img.shields.io/badge/version-5.0.0--alpha.12-f59e0b?style=for-the-badge)](#更新日志)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=for-the-badge)](https://www.gnu.org/licenses/gpl-3.0)
 [![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-安装-f97316?style=for-the-badge)](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B)
-[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.11-f59e0b?style=for-the-badge)](#安装)
+[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.12-f59e0b?style=for-the-badge)](#安装)
 
 在未登录状态下解锁视频画质与只读评论，并提供倍速、前进后退、长按临时加速、自动暂停防护和直播分区加载兜底。登录后继续保留通用播放器控制。
 
@@ -16,7 +16,7 @@
 </div>
 
 > [!TIP]
-> 当前源码版本为 `5.0.0-alpha.11`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
+> 当前源码版本为 `5.0.0-alpha.12`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
 
 ## 主要功能
 
@@ -35,13 +35,13 @@
 | 渠道 | 安装地址 | 说明 |
 |---|---|---|
 | Greasy Fork | [安装稳定发布版](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B) | 使用平台更新机制 |
-| jsDelivr | [安装 v5.0.0-alpha.11](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.11/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.11` |
+| jsDelivr | [安装 v5.0.0-alpha.12](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.12/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.12` |
 | GitHub | [查看源码](https://github.com/zhikanyeye/Bilibili-Freeview) | 查看代码、提交记录与 Issues |
 
 安装后打开支持的 B 站页面即可运行。画质、评论、直播和防登录功能建议在未登录窗口中测试。
 
 > [!IMPORTANT]
-> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.11`，可避免分支后续变化影响当前安装内容。
+> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.12`，可避免分支后续变化影响当前安装内容。
 
 ## 快速使用
 
@@ -96,7 +96,7 @@
 | 设置 | 默认值 | 说明 |
 |---|---:|---|
 | 首选画质 | 1080P | 可选 1080P、720P、480P、360P |
-| 协议级解锁 | 开启 | 关闭并刷新后切换到客户端兼容模式 |
+| 画质解锁模式 | 协议级解锁（推荐） | 可选「协议级解锁」或「客户端无限试用」，两种模式均保留模拟登录与原生评论区 |
 | 切换时暂停 | 关闭 | 仅客户端兼容模式切换试用画质时使用 |
 | 解锁全部评论 | 开启 | 控制支持页面的只读评论重绘 |
 | 分页加载评论 | 关闭 | 关闭时使用无限滚动，切换后刷新生效 |
@@ -136,7 +136,7 @@
 <summary><strong>展开查看技术实现</strong></summary>
 
 - **协议级解锁**：默认注入会话级 `DedeUserID`，清理低画质 SSR 数据，对 `playurl` 请求按首选画质进行 WBI 重签，并从可播放响应中选择完整媒体流。
-- **客户端兼容**：关闭协议级解锁并刷新后，使用高清试用按钮和画质掉档恢复作为备用路径；可通过脚本管理器菜单单独开关试用模式画质守护。
+- **客户端兼容**：在设置面板切换为「客户端无限试用」并刷新后，自动点击试用按钮并静默结束回调、延长 30 秒倒计时实现无限试用，同时完整保留全站模拟登录与原生评论区。
 - **评论读取**：直接调用 B 站评论 API 并完成 WBI 签名，在安全的评论容器内渲染只读列表。
 - **富文本显示**：根据 `rich_text_nodes` 渲染评论图片和表情；投票使用评论数据提供的标题与跳转地址。若接口未返回投票选项，脚本提供官方页面入口。
 - **播放器控制**：通过媒体倍速 setter、`ratechange`、播放器重挂载和定时校验保持用户设置。
@@ -167,6 +167,14 @@
 ## 更新日志
 
 以下内容记录各版本当时的行为。当前功能、入口和限制以前文说明为准。
+
+### v5.0.0-alpha.12 (2026-12-14)
+
+- 解锁免费番剧（如 `ep508404`《间谍过家家》第 1 集等非大会员 1080P 集数）未登录直出 1080P：新增首屏 `window.nano.createPlayer` / `__PLAYURL_HYDRATE_DATA__` 劫持及 PGC/OGV 接口 UGC 1080P DASH 流嫁接，开播与手动切 1080P 均可直接生效；VIP 试看集与低清老番自动跳过不重试。
+- 修复客户端无限试用模式：放行试用按钮不被登录层拦截、与掉档冷却解耦以稳定自动点击「试看 30 秒」，并静默播放器原型 `endTrial` 同时精准延长 30 秒试用定时器实现真正无限试用（不干扰心跳与进度上报）。
+- 彻底解耦「全站模拟登录 / 原生评论区」与「画质解锁模式」：切换至客户端无限试用模式不再退出模拟登录、不破坏原生评论区，仅保持播放器 `/x/player/wbi/v2` 的 `login_mid=0` 以正常触发试用。
+- 尊重用户手动切换低画质（720P / 480P / 360P）不再强行拉回 1080P；纯 360P/480P 低清源在试用模式下自动返回 `isVideoAble=false` 避免弹出无意义试用提示。
+- 移除油猴菜单冗余的「试用模式画质守护」入口，并在设置面板将模式切换统一升级为清晰的「画质解锁模式」下拉选择。
 
 ### v5.0.0-alpha.11 (2026-12-14)
 

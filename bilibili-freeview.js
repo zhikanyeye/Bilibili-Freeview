@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.11
+// @version      5.0.0-alpha.12
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -50,7 +50,6 @@
 // @grant        GM_setValue
 // @grant        GM_addStyle
 // @grant        GM_registerMenuCommand
-// @grant        GM_unregisterMenuCommand
 // @run-at       document-start
 // @noframes
 // ==/UserScript==
@@ -70,6 +69,8 @@
     TOAST_CHECK_INTERVAL: 100,
     CLICK_TIMEOUT: 800,
     AUTO_RESUME_INTERVAL: 1200,
+    // 客户端无限试用倒计时延长（约 3.47 天）
+    TRIAL_TIMEOUT: 300000000,
     // 协议模式掉档检查间隔
     RE_UNLOCK_INTERVAL: 3000
   };
@@ -80,8 +81,7 @@
     enableCommentUnlock: GM_getValue('enableCommentUnlock', true),
     enableReplyPagination: GM_getValue('enableReplyPagination', false),
     enableLiveAreaUnlock: GM_getValue('enableLiveAreaUnlock', true),
-    enableProtocolUnlock: GM_getValue('enableProtocolUnlock', true),  // false 时回退旧客户端架构
-    enableTrial1080p: GM_getValue('enableTrial1080p', true),
+    enableProtocolUnlock: GM_getValue('enableProtocolUnlock', true),  // false 时切换为客户端无限试用模式
     playbackRate: Number(GM_getValue('playbackRate', 1)) || 1,
     customPlaybackRate: Number(GM_getValue('customPlaybackRate', 1.5)) || 1.5,
     enablePlaybackRateControl: GM_getValue('enablePlaybackRateControl', true),
@@ -89,31 +89,6 @@
     seekForwardSeconds: Math.max(1, Math.min(300, Math.round(Number(GM_getValue('seekForwardSeconds', 15)) || 15))),
     holdPlaybackRate: Math.max(1, Math.min(16, Number(GM_getValue('holdPlaybackRate', 2)) || 2))
   };
-
-  let trial1080pMenuId = null;
-  let trial1080pMenuRegistered = false;
-  function registerTrial1080pMenu() {
-    try {
-      const canUnregister = typeof GM_unregisterMenuCommand === 'function';
-      if (trial1080pMenuRegistered && (!canUnregister || trial1080pMenuId == null)) return;
-      if (trial1080pMenuRegistered && canUnregister) {
-        GM_unregisterMenuCommand(trial1080pMenuId);
-      }
-      trial1080pMenuId = GM_registerMenuCommand(
-        `试用模式画质守护：${options.enableTrial1080p ? '开（点击关闭）' : '关（点击开启）'}`,
-        () => {
-          options.enableTrial1080p = !options.enableTrial1080p;
-          GM_setValue('enableTrial1080p', options.enableTrial1080p);
-          registerTrial1080pMenu();
-          console.info(`[Bilibili脚本] 试用模式画质守护已${options.enableTrial1080p ? '开启' : '关闭'}；播放器截流模式不受影响`);
-        }
-      );
-      trial1080pMenuRegistered = true;
-    } catch (e) {
-      console.warn('[Bilibili脚本] 注册试用1080P菜单失败:', e);
-    }
-  }
-  registerTrial1080pMenu();
 
   // 菜单需在其他模块之前注册，避免页面初始化异常或登录分支影响设置入口。
   installSettingsPanel();
@@ -145,8 +120,6 @@
 
   function shouldUseNativeCommentUnlock() {
     if (!options.enableCommentUnlock || options.enableReplyPagination) return false;
-    // 播放页关闭协议解锁（进入客户端试用模式）时不伪造登录态，以免隐藏试用按钮，改走兼容评论视图
-    if (isPlaybackPage() && !options.enableProtocolUnlock) return false;
     return true;
   }
 
@@ -168,10 +141,10 @@
 
   function shouldEnableGuestSessionSpoof() {
     if (isBilibiliLoggedIn() || isRealAuthRequiredPage()) return false;
-    // 播放页显式关闭协议解锁（进入客户端试用模式）时不伪造登录态，避免隐藏试用按钮
-    if (isPlaybackPage()) return !!options.enableProtocolUnlock;
-    // 首页、直播、搜索、番剧/影视频道、动态/Opus、专栏、空间等板块默认模拟普通登录用户态
-    return !!options.enableProtocolUnlock || shouldUseNativeCommentUnlock();
+    // 站点模拟登录层与播放器画质模式彻底解耦：
+    // 无论协议级解锁还是客户端无限试用模式，全站统一保持模拟登录与原生评论区解锁；
+    // 客户端无限试用模式下仅不介入 /x/player/wbi/v2（保留服务端 login_mid=0），播放器仍按未登录弹出并无限维持「试看30秒」。
+    return true;
   }
 
   /* ========== 工具函数 ========== */
@@ -330,6 +303,7 @@
   let _dropWatchCapQn = 0;
   let _dropWatchLastCur = 0;
   let _dropWatchStuckStreak = 0;
+  let _manualQualityChoice = 0;
   let _playinfoWriteAllow = false;
   let _playinfoKey = ''; // aid_cid，避免 SPA 切视频串流
   let _videoGeneration = 0;
@@ -341,6 +315,43 @@
     _dropWatchCapQn = 0;
     _dropWatchLastCur = 0;
     _dropWatchStuckStreak = 0;
+    _manualQualityChoice = 0;
+  }
+
+  function parseManualQualityFromItem(el) {
+    if (!el) return null;
+    const rawVal = el.dataset?.value ?? el.getAttribute?.('data-value') ?? el.dataset?.qn ?? el.getAttribute?.('data-qn');
+    if (rawVal != null && rawVal !== '') {
+      const n = Number(rawVal);
+      if (Number.isFinite(n) && n >= 0) return n;
+    }
+    const text = (el.textContent || '').trim();
+    if (!text) return null;
+    if (/自动/.test(text)) return 0;
+    if (/360\s*[pP]/.test(text)) return 16;
+    if (/480\s*[pP]/.test(text)) return 32;
+    if (/720\s*[pP]/.test(text)) return 64;
+    if (/1080\s*[pP]/.test(text)) return 80;
+    return null;
+  }
+
+  let manualQualityListenerInstalled = false;
+  function installManualQualityListener() {
+    if (manualQualityListenerInstalled || !isPlaybackPage() || isBilibiliLoggedIn()) return;
+    manualQualityListenerInstalled = true;
+    document.addEventListener('click', (e) => {
+      try {
+        if (e.isTrusted === false) return;
+        const item = e.target?.closest?.('.bpx-player-ctrl-quality-menu-item, .squirtle-select-item');
+        if (!item) return;
+        const chosen = parseManualQualityFromItem(item);
+        if (chosen == null) return;
+        _manualQualityChoice = chosen;
+        _dropWatchLastCur = 0;
+        _dropWatchStuckStreak = 0;
+        if (chosen === 0 || chosen > _dropWatchCapQn) _dropWatchCapQn = 0;
+      } catch (err) {}
+    }, true);
   }
   function clearPlayinfoSSR() {
     try {
@@ -1606,6 +1617,292 @@
   const PROTOCOL_UNLOCK_TARGET_QN = 80;
   let playurlUnlockInstalled = false;
 
+  function isPgcPlayurlUrl(rawUrl) {
+    if (!rawUrl) return false;
+    return rawUrl.includes('/pgc/player/web/playurl')
+      || rawUrl.includes('/pgc/player/web/v2/playurl')
+      || rawUrl.includes('/ogv/player/playview');
+  }
+
+  const _bangumiArcCache = new Map();
+  function cacheBangumiArc(key, arc) {
+    if (!arc || typeof arc !== 'object') return;
+    const aid = String(arc.aid || arc.avid || '');
+    const cid = String(arc.cid || '');
+    const bvid = String(arc.bvid || '');
+    if (!aid || !cid) return;
+    const entry = { aid, cid, bvid };
+    if (key) _bangumiArcCache.set(String(key).toLowerCase(), entry);
+    _bangumiArcCache.set('last', entry);
+  }
+
+  function extractRequestedQn(rawUrl) {
+    try {
+      const qn = Number(new URL(rawUrl, location.href).searchParams.get('qn') || 0);
+      return Number.isFinite(qn) && qn > 0 ? qn : 0;
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  function patchBangumiUserStatus(payload) {
+    try {
+      const status = payload?.result?.user_status || payload?.data?.user_status;
+      if (!status || typeof status !== 'object') return;
+      const { dueMs } = buildGuestVipData();
+      status.is_login = typeof status.is_login === 'boolean' ? true : 1;
+      status.vip_info = Object.assign({}, status.vip_info, {
+        status: 1,
+        type: 2,
+        due_date: dueMs
+      });
+    } catch (e) {}
+  }
+
+  function shouldUpgradePgcPayload(json, rawUrl = '') {
+    if (!json || json.code !== 0) return false;
+    const data = getPlayurlPayload(json);
+    if (!data) return false;
+    if (data.is_preview === 1 || data.is_preview === true || data.isPreview === 1 || data.isPreview === true || data.preview === 1 || data.preview === true) {
+      return false;
+    }
+    const declared = declaredMaxQn(json);
+    const actual = maxQnOfPlayurl(json);
+    if (declared <= 0) return false;
+    const desired = Math.min(Math.max(getTargetQn(), extractRequestedQn(rawUrl)), declared);
+    return desired > actual;
+  }
+
+  async function resolveBangumiArcIds(json, rawUrl = '', hint = null) {
+    const directArc = hint?.arc || json?.result?.arc || json?.data?.arc;
+    if (directArc?.aid && directArc?.cid) {
+      cacheBangumiArc(hint?.epId ? `ep${hint.epId}` : getUrlBangumiId(), directArc);
+      return { aid: String(directArc.aid), cid: String(directArc.cid), bvid: String(directArc.bvid || '') };
+    }
+    let epId = String(hint?.epId || '').replace(/^ep/i, '');
+    try {
+      const u = new URL(rawUrl || location.href, location.href);
+      const urlAid = u.searchParams.get('avid') || u.searchParams.get('aid') || '';
+      const urlCid = u.searchParams.get('cid') || '';
+      if (!epId) epId = String(u.searchParams.get('ep_id') || '').replace(/^ep/i, '');
+      if (urlAid && urlCid) {
+        const entry = { aid: urlAid, cid: urlCid, bvid: u.searchParams.get('bvid') || '' };
+        cacheBangumiArc(epId ? `ep${epId}` : getUrlBangumiId(), entry);
+        return entry;
+      }
+    } catch (e) {}
+
+    if (!epId) {
+      const m = getUrlBangumiId().match(/^ep(\d+)$/i);
+      if (m) epId = m[1];
+    }
+    if (epId) {
+      const cached = _bangumiArcCache.get(`ep${epId}`);
+      if (cached?.aid && cached?.cid) return cached;
+    }
+
+    const stateIds = getVideoIdsFromState();
+    if (stateIds.aid && stateIds.cid) return stateIds;
+
+    if (epId) {
+      try {
+        const res = await nativePageFetch(`https://api.bilibili.com/pgc/view/web/season?ep_id=${encodeURIComponent(epId)}`, {
+          credentials: 'include',
+          method: 'GET'
+        });
+        const seasonJson = await parseFetchResponseJson(res);
+        const episodes = seasonJson?.result?.episodes;
+        if (Array.isArray(episodes)) {
+          for (const ep of episodes) {
+            if (ep?.id && ep?.aid && ep?.cid) {
+              cacheBangumiArc(`ep${ep.id}`, { aid: ep.aid, cid: ep.cid, bvid: ep.bvid || '' });
+            }
+          }
+          const found = _bangumiArcCache.get(`ep${epId}`);
+          if (found?.aid && found?.cid) return found;
+        }
+      } catch (e) {}
+    }
+
+    return _bangumiArcCache.get('last') || { aid: '', cid: '', bvid: '' };
+  }
+
+  function graftUgcDashIntoPgc(pgcJson, ugcJson, desiredQn) {
+    const pgcData = getPlayurlPayload(pgcJson);
+    const ugcData = getPlayurlPayload(ugcJson);
+    if (!pgcData || !ugcData || ugcJson?.code !== 0) return false;
+    if (!Array.isArray(ugcData.dash?.video) || !ugcData.dash.video.length) return false;
+
+    const pgcActual = maxQnOfPlayurl(pgcJson);
+    const ugcActual = maxQnOfPlayurl(ugcJson);
+    if (ugcActual <= pgcActual) return false;
+
+    const pgcLen = Number(pgcData.timelength || (pgcData.dash?.duration ? pgcData.dash.duration * 1000 : 0) || 0);
+    const ugcLen = Number(ugcData.timelength || (ugcData.dash?.duration ? ugcData.dash.duration * 1000 : 0) || 0);
+    if (pgcLen > 90000 && ugcLen > 0 && ugcLen < pgcLen * 0.85) return false;
+
+    const normalizeTrack = (t) => {
+      if (!t || typeof t !== 'object') return t;
+      const sap = t.startWithSAP ?? t.startWithSap ?? t.start_with_sap;
+      return sap != null ? { ...t, startWithSAP: sap, start_with_sap: sap } : { ...t };
+    };
+    const graftedDash = {
+      ...ugcData.dash,
+      video: ugcData.dash.video.map(normalizeTrack),
+      audio: Array.isArray(ugcData.dash.audio) ? ugcData.dash.audio.map(normalizeTrack) : (pgcData.dash?.audio || [])
+    };
+
+    pgcData.dash = graftedDash;
+    pgcData.need_login = 0;
+    pgcData.need_vip = 0;
+    pgcData.is_preview = 0;
+    pgcData.isPreview = 0;
+    const target = Math.min(desiredQn || getTargetQn(), ugcActual);
+    pgcData.quality = ugcActual >= target ? target : ugcActual;
+    if (Array.isArray(pgcData.accept_quality)) {
+      const merged = new Set([...pgcData.accept_quality, ...(ugcData.accept_quality || []), ugcActual]);
+      pgcData.accept_quality = [...merged].sort((a, b) => b - a);
+    } else if (Array.isArray(ugcData.accept_quality)) {
+      pgcData.accept_quality = [...ugcData.accept_quality];
+    }
+    if (Array.isArray(pgcData.support_formats)) {
+      pgcData.support_formats = pgcData.support_formats.map((fmt) => {
+        if (!fmt || typeof fmt !== 'object') return fmt;
+        const next = { ...fmt };
+        if (next.quality != null && next.quality <= ugcActual) {
+          next.need_login = false;
+          next.need_vip = false;
+          delete next.attribute;
+        }
+        return next;
+      });
+    }
+    return true;
+  }
+
+  // 免费番剧（非大会员专享集）在 PGC 未登录接口会被服务端硬锁 480P，改用同集 aid/cid 走 /x/player/playurl 获取真 1080P DASH 流嫁接回 PGC 结构
+  async function upgradePgcPlayurlWithUgc(json, rawUrl = '', hint = null) {
+    try {
+      if (!options.enableProtocolUnlock || isBilibiliLoggedIn()) return false;
+      if (!shouldUpgradePgcPayload(json, rawUrl)) return false;
+
+      const declared = declaredMaxQn(json);
+      const desired = Math.min(Math.max(getTargetQn(), extractRequestedQn(rawUrl)), declared);
+      const { aid, cid } = await resolveBangumiArcIds(json, rawUrl, hint);
+      if (!aid || !cid) return false;
+
+      ensureFakeLoginCookie();
+      const ugcUrl = `https://api.bilibili.com/x/player/playurl?avid=${encodeURIComponent(aid)}&cid=${encodeURIComponent(cid)}&qn=${encodeURIComponent(String(desired))}&fnval=4048&fourk=1&try_look=1`;
+      const res = await nativePageFetch(ugcUrl, { credentials: 'include', method: 'GET' });
+      const ugcJson = await parseFetchResponseJson(res);
+      return graftUgcDashIntoPgc(json, ugcJson, desired);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function patchBangumiNanoConfig(config) {
+    if (!config || typeof config !== 'object') return false;
+    const ssrData = config.prefetch?.playUrl;
+    const epId = config.episodeId || '';
+    const arc = ssrData?.result?.arc || ssrData?.data?.arc;
+    if (arc) cacheBangumiArc(epId ? `ep${epId}` : getUrlBangumiId(), arc);
+
+    if (ssrData?.code === 0) {
+      patchBangumiUserStatus(ssrData);
+    }
+
+    const canWrapReq = typeof config.requestConfig?.reqHttpPlayUrlInfo === 'function';
+    if (ssrData && shouldUpgradePgcPayload(ssrData, location.href) && canWrapReq) {
+      // 移除低清 480P 同步预取，让 nanoPlayer 走异步 reqHttpPlayUrlInfo 获取 1080P 嫁接流
+      delete config.prefetch.playUrl;
+      const origReq = config.requestConfig.reqHttpPlayUrlInfo;
+      config.requestConfig.reqHttpPlayUrlInfo = async function (...args) {
+        const res = await origReq.apply(this, args);
+        try {
+          const payload = res?.data && typeof res.data === 'object' ? res.data : res;
+          if (payload?.code === 0) {
+            patchBangumiUserStatus(payload);
+            const upgraded = await upgradePgcPlayurlWithUgc(payload, location.href, {
+              epId,
+              arc: payload?.result?.arc || payload?.data?.arc || arc
+            });
+            if (upgraded) normalizePlayurlQuality(payload);
+            const reqKey = `${getUrlBangumiId() || (epId ? `ep${epId}` : '')}_${(payload?.result?.arc || arc)?.cid || ''}`;
+            recordPlayurlQualityCaps(payload, true, true);
+            if (reqKey && reqKey !== '_') _playinfoKey = reqKey;
+          }
+        } catch (e) {}
+        return res;
+      };
+      return true;
+    }
+
+    if (ssrData?.code === 0) {
+      recordPlayurlQualityCaps(ssrData, true, true);
+    }
+    return false;
+  }
+
+  let bangumiSsrUnlockInstalled = false;
+  function installBangumiSsrUnlock() {
+    if (bangumiSsrUnlockInstalled || !PAGE_RE.bangumi.test(location.href) || !options.enableProtocolUnlock || isBilibiliLoggedIn()) return;
+    bangumiSsrUnlockInstalled = true;
+
+    // 捕获 SSR 写入的 __PLAYURL_HYDRATE_DATA__ 以提前缓存 aid/cid，并同步 user_status
+    try {
+      let hydrateVal = unsafeWindow.__PLAYURL_HYDRATE_DATA__;
+      if (hydrateVal?.result?.arc) cacheBangumiArc(getUrlBangumiId(), hydrateVal.result.arc);
+      Object.defineProperty(unsafeWindow, '__PLAYURL_HYDRATE_DATA__', {
+        configurable: true,
+        enumerable: true,
+        get() { return hydrateVal; },
+        set(v) {
+          hydrateVal = v;
+          try {
+            if (v?.result?.arc) cacheBangumiArc(getUrlBangumiId(), v.result.arc);
+            if (v?.code === 0) patchBangumiUserStatus(v);
+          } catch (e) {}
+        }
+      });
+    } catch (e) {}
+
+    // 劫持 window.nano.createPlayer，在番剧播放器首屏启动前完成免费 1080P 嫁接
+    const wrapNano = (nanoObj) => {
+      if (!nanoObj || typeof nanoObj !== 'object' || nanoObj.__bfqNanoWrapped) return;
+      nanoObj.__bfqNanoWrapped = true;
+      let origCreate = typeof nanoObj.createPlayer === 'function' ? nanoObj.createPlayer : null;
+      const wrappedCreate = function (config, ...rest) {
+        try { patchBangumiNanoConfig(config); } catch (e) {}
+        return origCreate.apply(this, [config, ...rest]);
+      };
+      try {
+        Object.defineProperty(nanoObj, 'createPlayer', {
+          configurable: true,
+          enumerable: true,
+          get() { return origCreate ? wrappedCreate : undefined; },
+          set(fn) { origCreate = typeof fn === 'function' ? fn : null; }
+        });
+      } catch (e) {
+        if (origCreate) nanoObj.createPlayer = wrappedCreate;
+      }
+    };
+
+    try {
+      let nanoVal = unsafeWindow.nano;
+      if (nanoVal) wrapNano(nanoVal);
+      Object.defineProperty(unsafeWindow, 'nano', {
+        configurable: true,
+        enumerable: true,
+        get() { return nanoVal; },
+        set(v) {
+          nanoVal = v;
+          if (v) wrapNano(v);
+        }
+      });
+    } catch (e) {}
+  }
+
   function recordPlayurlQualityCaps(json, isNewKey = false, strictActual = false) {
     const declared = declaredMaxQn(json);
     const actual = maxQnOfPlayurl(json);
@@ -1711,9 +2008,9 @@
     }
   }
 
-  // 视频本身没有目标画质（如最高仅 720P/480P/360P）或多次重签/切换仍达不到更高档时，不再反复尝试切换/重试
+  // 视频本身没有目标画质（如最高仅 720P/480P/360P）、用户当前视频手动切低画质或多次重签/切换仍达不到更高档时，不再反复尝试切换/重试
   function getEffectiveTargetQn(player = unsafeWindow.player) {
-    let target = getTargetQn();
+    let target = _manualQualityChoice > 0 ? _manualQualityChoice : getTargetQn();
     if (_videoMaxQn > 0) {
       target = Math.min(target, _videoMaxQn);
     } else if (player) {
@@ -1736,7 +2033,8 @@
       if (k === 'w_rid' || k === 'wts') continue;
       params[k] = v;
     }
-    const reqQn = _videoMaxQn > 0 ? Math.min(getTargetQn(), _videoMaxQn) : getTargetQn();
+    const baseQn = Math.max(getTargetQn(), extractRequestedQn(rawUrl));
+    const reqQn = _videoMaxQn > 0 ? Math.min(baseQn, _videoMaxQn) : baseQn;
     params.qn = String(reqQn);
     params.platform = 'pc';
     params.fnval = '4048';
@@ -1796,7 +2094,7 @@
     try {
       const data = getPlayurlPayload(json);
       if (!json || json.code !== 0 || !data) return json;
-      const target = getTargetQn();
+      const target = _manualQualityChoice > 0 ? _manualQualityChoice : getTargetQn();
 
       // 清除前端锁档标记（菜单里显示「需登录」的根源）
       data.need_login = 0;
@@ -2397,6 +2695,22 @@
           try {
             res = await originFetch(input, init);
             const text = await res.clone().text();
+            if (rawUrl.includes('/ogv/player/playview') && options.enableProtocolUnlock) {
+              try {
+                const json = JSON.parse(text);
+                patchBangumiUserStatus(json);
+                if (json?.data?.video_info) {
+                  json.data.video_info.need_login = 0;
+                  await upgradePgcPlayurlWithUgc(json, rawUrl);
+                  const reqKey = getPlayurlRequestKey(rawUrl);
+                  const isNewKey = !!(reqKey && reqKey !== _playinfoKey);
+                  recordPlayurlQualityCaps(json, isNewKey, true);
+                  if (reqKey) _playinfoKey = reqKey;
+                  if (hasPlayableMedia(json)) normalizePlayurlQuality(json);
+                }
+                return createReusableJsonResponse(JSON.stringify(json), res);
+              } catch (e) {}
+            }
             const patched = patchGuestResponseByUrl(rawUrl, text);
             if (patched === text) return res;
             return createReusableJsonResponse(patched, res);
@@ -2549,6 +2863,7 @@
     ensureFakeLoginCookie();
     patchPlayerProfileQuality();
     clearPlayinfoSSR();
+    installBangumiSsrUnlock();
     installSpaPlayinfoReset();
 
     const fetchPlayurlJson = async (rawUrl, useTryLook) => {
@@ -2600,6 +2915,17 @@
           patchPlayerProfileQuality();
 
           let { json: json1 } = await fetchPlayurlJson(rawUrl, true);
+          if (isPgcPlayurlUrl(rawUrl) && json1?.code === 0) {
+            await upgradePgcPlayurlWithUgc(json1, rawUrl);
+            if (hasPlayableMedia(json1)) {
+              json1 = normalizePlayurlQuality(json1);
+              if (requestGeneration === _videoGeneration) {
+                writePlayinfo(json1, reqKey, requestGeneration, false);
+              }
+              if (requestGeneration !== _videoGeneration) return originFetch(input, init);
+              return createReusableJsonResponse(JSON.stringify(json1));
+            }
+          }
           if (hasPlayableMedia(json1) && !isTrialOnlyPlayurl(json1)) {
             json1 = normalizePlayurlQuality(json1);
             if (requestGeneration === _videoGeneration) {
@@ -2708,7 +3034,9 @@
           patchPlayerProfileQuality();
 
           let { json } = await fetchPlayurlJson(rawUrl, true);
-          if (isTrialOnlyPlayurl(json)) {
+          if (isPgcPlayurlUrl(rawUrl) && json?.code === 0) {
+            await upgradePgcPlayurlWithUgc(json, rawUrl);
+          } else if (isTrialOnlyPlayurl(json)) {
             console.warn('[Bilibili脚本] XHR try_look 未达目标画质，重试');
             let json2;
             ({ json: json2 } = await fetchPlayurlJson(rawUrl, false));
@@ -3759,6 +4087,7 @@
   installLiveQualityUnlock();
   installPlayurlUnlock();
   installAlwaysQualityGuard();
+  installManualQualityListener();
   setupDynamicCommentBtnModifier();
 
   /* ========== 初始化评论模块 ========== */
@@ -3896,8 +4225,9 @@
 
   const isViewportLoginLayer = (el) => {
     if (!el || el.nodeType !== 1 || isInHeader(el)) return false;
-    // 顶栏登录按钮本身不隐藏
+    // 顶栏登录按钮本身不隐藏；客户端试用模式下保留播放器「试看30秒」按钮
     if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry')) return false;
+    if (!options.enableProtocolUnlock && (el.matches?.('.bpx-player-toast-confirm-login') || el.querySelector?.('.bpx-player-toast-confirm-login'))) return false;
     if (el.matches?.(LOGIN_MASK_SELECTOR) || el.matches?.(LOGIN_POPUP_SELECTOR) || isLoginPromptDialog(el)) return true;
 
     const cls = typeof el.className === 'string' ? el.className : '';
@@ -4211,12 +4541,33 @@
       const originDef = objectCtor?.defineProperty;
       if (typeof originDef !== 'function' || originDef.__bfqTrialFlagsPatched) return;
       const patched = function (obj, prop, desc) {
-      if (options.enableTrial1080p && (prop === 'isViewToday' || prop === 'isVideoAble')) {
-        if (obj !== globalThis && obj !== unsafeWindow && obj !== window && !(obj instanceof Element)) {
-          desc = { get: () => true, enumerable: !!desc?.enumerable, configurable: true };
+        if (obj && typeof obj === 'object'
+          && obj !== globalThis && obj !== unsafeWindow && obj !== window && !(obj instanceof Element)) {
+          if (prop === 'isViewToday') {
+            desc = { get: () => true, enumerable: !!desc?.enumerable, configurable: true };
+          } else if (prop === 'isVideoAble') {
+            desc = {
+              get() {
+                try {
+                  const hq = this?.highestQuality?.quality;
+                  if (Number.isFinite(hq) && hq > 0 && hq <= 32) return false;
+                } catch (e) {}
+                return true;
+              },
+              enumerable: !!desc?.enumerable,
+              configurable: true
+            };
+          } else if (prop === 'endTrial') {
+            const rawFn = String(desc?.value || desc?.get || '');
+            const isPlayerTrialProto = ('startTrialHq' in obj) || ('isViewToday' in obj) || ('isVideoAble' in obj)
+              || /isTrialQuality|thirtyseconds_end|hdPreviewEnded|hasTrialed/.test(rawFn);
+            if (isPlayerTrialProto) {
+              const noopEndTrial = function () {};
+              desc = { value: noopEndTrial, writable: true, enumerable: !!desc?.enumerable, configurable: true };
+            }
+          }
         }
-      }
-      return originDef.call(this, obj, prop, desc);
+        return originDef.call(this, obj, prop, desc);
       };
       originDef(patched, '__bfqTrialFlagsPatched', { value: true });
       objectCtor.defineProperty = patched;
@@ -4224,18 +4575,56 @@
     patchTrialFlags(Object);
     if (unsafeWindow.Object && unsafeWindow.Object !== Object) patchTrialFlags(unsafeWindow.Object);
 
-    // 参考用户提供的 v50 脚本：不改写全局定时器，避免干扰站点心跳与进度上报。
-    // 试用按钮与画质请求共用冷却，已达标或状态未知时不触碰播放器。
+    // 精准延长播放器 30 秒试用结束倒计时（仅匹配 endTrial 或点击试用按钮后 10 秒内的 30000ms 定时器，不干扰心跳与进度上报）
+    let lastTrialClickAt = 0;
+    let hasEnteredTrial = false;
+    const isTrialEndTimeout = (fn, delayNum) => {
+      if (delayNum !== 30000) return false;
+      const fnName = typeof fn === 'function' ? String(fn.name || '') : '';
+      if (fnName === 'endTrial' || fnName === 'bound endTrial') return true;
+      const fnText = typeof fn === 'function' ? String(fn) : String(fn || '');
+      if (/isTrialQuality|thirtyseconds_end|hdPreviewEnded|高清试看已结束|hasTrialed/.test(fnText)) return true;
+      return lastTrialClickAt > 0 && Date.now() - lastTrialClickAt <= 10000;
+    };
+
+    try {
+      const originSetTimeout = unsafeWindow.setTimeout;
+      if (typeof originSetTimeout === 'function' && !originSetTimeout.__bfqTrialTimerPatched) {
+        const wrappedSetTimeout = function (fn, delay, ...rest) {
+          const delayNum = Number(delay);
+          if (isTrialEndTimeout(fn, delayNum)) {
+            delay = CONFIG.TRIAL_TIMEOUT;
+          }
+          return originSetTimeout.call(this, fn, delay, ...rest);
+        };
+        wrappedSetTimeout.__bfqTrialTimerPatched = true;
+        unsafeWindow.setTimeout = wrappedSetTimeout;
+      }
+    } catch (e) {}
+
+    // 监听用户手动点击「试看30秒」，同步记录时间窗口以保障无限试用
+    document.addEventListener('click', (e) => {
+      if (e.target?.closest?.('.bpx-player-toast-confirm-login')) {
+        lastTrialClickAt = Date.now();
+        hasEnteredTrial = true;
+      }
+    }, true);
+
+    // 试用按钮自动点击与画质掉档恢复解耦：不再因画质状态 unknown 或 requestQuality 冷却错过「试看30秒」按钮
     let lastQualityActionAt = 0;
     let pendingTrialClick = false;
     const clickedTrialButtons = new WeakSet();
+    const canClickTrialButton = () => {
+      return isPlaybackPage() && !document.hidden && !isBilibiliLoggedIn()
+        && getKnownQualityState() !== 'high';
+    };
     const canActOnQuality = () => {
       return isPlaybackPage() && !document.hidden && !isBilibiliLoggedIn()
-        && canForceTrialQuality(options.enableTrial1080p, getKnownQualityState(), lastQualityActionAt);
+        && canForceTrialQuality(true, getKnownQualityState(), lastQualityActionAt);
     };
 
     const requestTargetQuality = (reason = 'manual') => {
-      if (!canActOnQuality()) return false;
+      if (!hasEnteredTrial || !canActOnQuality()) return false;
       const target = getEffectiveTargetQn();
       try {
         const player = unsafeWindow.player;
@@ -4259,48 +4648,56 @@
     // 同时处理首次加载、试用到期掉档和 SPA 切换后重建的播放器。
     const observeTrialButton = () => {
       const checkTrialButton = () => {
-        if (pendingTrialClick || !canActOnQuality()) return;
         const btn = document.querySelector('.bpx-player-toast-confirm-login');
-        if (!btn || clickedTrialButtons.has(btn)) { requestTargetQuality('trial-drop-watch'); return; }
-        pendingTrialClick = true;
+        if (btn && !clickedTrialButtons.has(btn)) {
+          if (pendingTrialClick || !canClickTrialButton()) return;
+          pendingTrialClick = true;
 
-        setTimeout(() => {
-          pendingTrialClick = false;
-          if (!btn.isConnected || !canActOnQuality()) return;
-          lastQualityActionAt = Date.now();
-          try { btn.click(); clickedTrialButtons.add(btn); } catch (e) { return; }
+          setTimeout(() => {
+            pendingTrialClick = false;
+            if (!btn.isConnected || clickedTrialButtons.has(btn) || !canClickTrialButton()) return;
+            lastTrialClickAt = Date.now();
+            lastQualityActionAt = Date.now();
+            hasEnteredTrial = true;
+            try { btn.click(); clickedTrialButtons.add(btn); } catch (e) { return; }
 
-          if (options.isWaitUntilHighQualityLoaded && unsafeWindow.player?.mediaElement) {
-            const media = unsafeWindow.player.mediaElement();
-            const wasPlaying = !media.paused;
-            if (wasPlaying) {
-              unsafeWindow.__BFQ_ALLOW_INTERNAL_PAUSE__?.();
-              media.pause();
+            if (options.isWaitUntilHighQualityLoaded && unsafeWindow.player?.mediaElement) {
+              const media = unsafeWindow.player.mediaElement();
+              const wasPlaying = !media.paused;
+              if (wasPlaying) {
+                unsafeWindow.__BFQ_ALLOW_INTERNAL_PAUSE__?.();
+                media.pause();
+              }
+              let resumed = false;
+              const resumeAfterSwitch = () => {
+                if (resumed) return;
+                resumed = true;
+                clearInterval(checkToast);
+                if (wasPlaying && media.isConnected && !media.ended && media.paused) {
+                  Promise.resolve(media.play()).catch(() => {});
+                }
+              };
+              const checkToast = setInterval(() => {
+                const toastTexts = document.querySelectorAll('.bpx-player-toast-text');
+                if ([...toastTexts].some(el => el.textContent.endsWith('试用中')) || getKnownQualityState() === 'high') {
+                  resumeAfterSwitch();
+                }
+              }, CONFIG.TOAST_CHECK_INTERVAL);
+              setTimeout(resumeAfterSwitch, 10000);
             }
-            let resumed = false;
-            const resumeAfterSwitch = () => {
-              if (resumed) return;
-              resumed = true;
-              clearInterval(checkToast);
-              if (wasPlaying && media.isConnected && !media.ended && media.paused) {
-                Promise.resolve(media.play()).catch(() => {});
-              }
-            };
-            const checkToast = setInterval(() => {
-              const toastTexts = document.querySelectorAll('.bpx-player-toast-text');
-              if ([...toastTexts].some(el => el.textContent.endsWith('试用中')) || getKnownQualityState() === 'high') {
-                resumeAfterSwitch();
-              }
-            }, CONFIG.TOAST_CHECK_INTERVAL);
-            setTimeout(resumeAfterSwitch, 10000);
-          }
-        }, CONFIG.BUTTON_CLICK_DELAY);
+          }, CONFIG.BUTTON_CLICK_DELAY);
+          return;
+        }
+        requestTargetQuality('trial-drop-watch');
       };
 
       const observer = new MutationObserver(checkTrialButton);
       observer.observe(document.body, { childList: true, subtree: true });
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) checkTrialButton();
+      });
       checkTrialButton();
-      setInterval(checkTrialButton, 2000);
+      setInterval(checkTrialButton, 1500);
     };
 
     if (document.body) observeTrialButton();
@@ -5020,10 +5417,13 @@
         </div>
         <div class="qp-row">
           <div class="qp-label-wrap">
-            <span class="qp-label">协议级解锁</span>
-            <span class="qp-desc">关闭后切换为客户端无限试用模式</span>
+            <span class="qp-label">画质解锁模式</span>
+            <span class="qp-desc">两种模式均保留模拟登录与原生评论区</span>
           </div>
-          <span class="switch" data-key="enableProtocolUnlock" data-status="${options.enableProtocolUnlock ? 'on' : 'off'}"></span>
+          <select data-key="qualityUnlockMode">
+            <option value="protocol" ${options.enableProtocolUnlock ? 'selected' : ''}>协议级解锁（推荐）</option>
+            <option value="trial" ${!options.enableProtocolUnlock ? 'selected' : ''}>客户端无限试用</option>
+          </select>
         </div>
       </div>
 
@@ -5092,11 +5492,18 @@
       if (el.tagName === 'SELECT') {
         el.onchange = e => {
           const value = e.target.value;
-          options.preferQuality = value;
-          _dropWatchCapQn = 0;
-          _dropWatchLastCur = 0;
-          _dropWatchStuckStreak = 0;
-          GM_setValue(el.dataset.key, value);
+          const key = el.dataset.key;
+          if (key === 'qualityUnlockMode') {
+            options.enableProtocolUnlock = value === 'protocol';
+            GM_setValue('enableProtocolUnlock', options.enableProtocolUnlock);
+          } else {
+            options.preferQuality = value;
+            _manualQualityChoice = 0;
+            _dropWatchCapQn = 0;
+            _dropWatchLastCur = 0;
+            _dropWatchStuckStreak = 0;
+            GM_setValue(key, value);
+          }
         };
       } else {
         el.onclick = () => {
