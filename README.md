@@ -4,10 +4,10 @@
 
 **高画质、完整只读评论与播放器增强，一份脚本集中解决。**
 
-[![Version](https://img.shields.io/badge/version-5.0.0--alpha.6-f59e0b?style=for-the-badge)](#更新日志)
+[![Version](https://img.shields.io/badge/version-5.0.0--alpha.7-f59e0b?style=for-the-badge)](#更新日志)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=for-the-badge)](https://www.gnu.org/licenses/gpl-3.0)
 [![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-安装-f97316?style=for-the-badge)](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B)
-[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.6-f59e0b?style=for-the-badge)](#安装)
+[![jsDelivr](https://img.shields.io/badge/jsDelivr-v5.0.0--alpha.7-f59e0b?style=for-the-badge)](#安装)
 
 在未登录状态下解锁视频画质与只读评论，并提供倍速、前进后退、长按临时加速、自动暂停防护和直播分区加载兜底。登录后继续保留通用播放器控制。
 
@@ -16,7 +16,7 @@
 </div>
 
 > [!TIP]
-> 当前源码版本为 `5.0.0-alpha.6`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
+> 当前源码版本为 `5.0.0-alpha.7`。5.0 alpha 已发布到 jsDelivr；Greasy Fork 的版本以其页面显示为准。
 
 ## 主要功能
 
@@ -35,13 +35,13 @@
 | 渠道 | 安装地址 | 说明 |
 |---|---|---|
 | Greasy Fork | [安装稳定发布版](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B) | 使用平台更新机制 |
-| jsDelivr | [安装 v5.0.0-alpha.6](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.6/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.6` |
+| jsDelivr | [安装 v5.0.0-alpha.7](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v5.0.0-alpha.7/bilibili-freeview.js) | 固定到版本标签 `v5.0.0-alpha.7` |
 | GitHub | [查看源码](https://github.com/zhikanyeye/Bilibili-Freeview) | 查看代码、提交记录与 Issues |
 
 安装后打开支持的 B 站页面即可运行。画质、评论、直播和防登录功能建议在未登录窗口中测试。
 
 > [!IMPORTANT]
-> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.6`，可避免分支后续变化影响当前安装内容。
+> jsDelivr 地址固定到版本标签 `v5.0.0-alpha.7`，可避免分支后续变化影响当前安装内容。
 
 ## 快速使用
 
@@ -167,6 +167,14 @@
 ## 更新日志
 
 以下内容记录各版本当时的行为。当前功能、入口和限制以前文说明为准。
+
+### v5.0.0-alpha.7 (2026-12-13)
+
+- 修复脚本倍速从其他倍率切回 `1.0x` 不生效的问题。
+- 试用模式同样按视频实际支持的最高画质封顶，彻底避免 360P 等低画质视频循环切换。
+- 修复「切换时暂停播放」在协议模式及直接切画质路径下不暂停的问题，切档完成或超时后自动恢复播放。
+- 强化播放 1 分钟「登录可完整播放」防护：补充 `is_preview` 检测、持续接管延迟加载或 SPA 重建后的 `player.getMediaInfo`，并补充播放器内登录提示弹窗拦截。
+- 修复播放页跳转主页时因残留伪造 `DedeUserID` 及误删 `buvid3` 引发的登录遮罩死循环问题。
 
 ### v5.0.0-alpha.6 (2026-12-13)
 

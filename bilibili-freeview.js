@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      5.0.0-alpha.6
+// @version      5.0.0-alpha.7
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -195,17 +195,27 @@
     }
   }
 
-  // 拦 top/feed/rcmd 前清 buvid3，避免 B 站按游客跟踪触发登录弹窗（DD1969 思路）
+  // 非播放页（如首页）清理未签名的伪造 DedeUserID，避免播放页切回主页时触发残缺登录态遮罩死循环
+  function clearFakeLoginCookie() {
+    if (isBilibiliLoggedIn()) return;
+    if (/(?:^|;\s*)DedeUserID=/.test(document.cookie || '')) {
+      document.cookie = 'DedeUserID=;expires=Thu, 01 Jan 1970 00:00:01 GMT;domain=.bilibili.com;path=/';
+      document.cookie = 'DedeUserID=;expires=Thu, 01 Jan 1970 00:00:01 GMT;path=/';
+    }
+  }
+
+  // 首页推荐流请求前清理伪造 DedeUserID（不再删 buvid3，避免触发新版首页风控导致登录遮罩死循环）
   let rcmdGuardInstalled = false;
   function installRcmdLoginGuard() {
     if (rcmdGuardInstalled || isBilibiliLoggedIn()) return;
     rcmdGuardInstalled = true;
+    if (!isPlaybackPage()) clearFakeLoginCookie();
     const originFetch = unsafeWindow.fetch?.bind(unsafeWindow);
     if (!originFetch) return;
     unsafeWindow.fetch = function(input, init) {
       const rawUrl = typeof input === 'string' ? input : (input?.url ?? '');
       if (rawUrl && rawUrl.includes('top/feed/rcmd')) {
-        document.cookie = 'buvid3=;expires=Thu, 01 Jan 1970 00:00:01 GMT;domain=.bilibili.com;path=/';
+        clearFakeLoginCookie();
       }
       return originFetch(input, init);
     };
@@ -374,6 +384,59 @@
     } catch (e) {}
   }
 
+  // 切换画质时暂停播放（当用户开启“切换时暂停播放”选项时生效，协议模式与试用模式通用）
+  let _qualitySwitchPauseActive = false;
+  function pauseWhileSwitchingQuality(targetQn) {
+    if (!options.isWaitUntilHighQualityLoaded || _qualitySwitchPauseActive) return false;
+    const player = unsafeWindow.player;
+    const media = player?.mediaElement?.() || document.querySelector('.bpx-player-container video, video');
+    if (!media || media.paused || media.ended) return false;
+
+    const cur = getCurrentPlayerQuality(player);
+    if (cur != null && cur >= targetQn) return false;
+
+    _qualitySwitchPauseActive = true;
+    unsafeWindow.__BFQ_ALLOW_INTERNAL_PAUSE__?.();
+    try { media.pause(); } catch (e) {
+      _qualitySwitchPauseActive = false;
+      return false;
+    }
+
+    let resumed = false;
+    let checkTimer = null;
+    let fallbackTimer = null;
+    const resume = () => {
+      if (resumed) return;
+      resumed = true;
+      _qualitySwitchPauseActive = false;
+      if (checkTimer) clearInterval(checkTimer);
+      if (fallbackTimer) clearTimeout(fallbackTimer);
+      try { media.removeEventListener('loadeddata', onLoaded, true); } catch (e) {}
+      if (media.isConnected && !media.ended && media.paused) {
+        Promise.resolve(media.play()).catch(() => {});
+      }
+    };
+    const isQualityReady = () => {
+      const nowQ = getCurrentPlayerQuality(unsafeWindow.player);
+      if (nowQ != null && nowQ >= targetQn) return true;
+      if (getKnownQualityState() === 'high') return true;
+      try {
+        const toastTexts = document.querySelectorAll('.bpx-player-toast-text');
+        if ([...toastTexts].some(el => /试用中|切换成功/.test(el.textContent || ''))) return true;
+      } catch (e) {}
+      return false;
+    };
+    const onLoaded = () => {
+      if (isQualityReady()) resume();
+    };
+    try { media.addEventListener('loadeddata', onLoaded, true); } catch (e) {}
+    checkTimer = setInterval(() => {
+      if (isQualityReady()) resume();
+    }, CONFIG.TOAST_CHECK_INTERVAL);
+    fallbackTimer = setTimeout(resume, 6000);
+    return true;
+  }
+
   // 强制切到目标画质（协议级也走，避免卡在 480/360）
   function forcePlayerTargetQuality(reason = 'protocol') {
     try {
@@ -396,10 +459,12 @@
       if (cur != null && cur >= qn) return false;
 
       if (typeof player.requestQuality === 'function') {
+        pauseWhileSwitchingQuality(qn);
         Promise.resolve(player.requestQuality(qn)).catch(() => {});
         return true;
       }
       if (typeof player.setQuality === 'function') {
+        pauseWhileSwitchingQuality(qn);
         Promise.resolve(player.setQuality(qn)).catch(() => {});
         return true;
       }
@@ -432,7 +497,7 @@
   }
 
   function getKnownQualityState(player = unsafeWindow.player) {
-    const effectiveTarget = getEffectiveTargetQn();
+    const effectiveTarget = getEffectiveTargetQn(player);
     const current = getCurrentPlayerQuality(player);
     if (current != null) return current >= effectiveTarget ? 'high' : 'low';
     try {
@@ -489,7 +554,10 @@
     if (!playable.length) return null;
     const unrestricted = playable.filter(candidate => {
       const data = candidate?.data || {};
-      return data.isPreview !== 1 && data.preview !== 1 && data.need_login !== 1 && data.need_login !== true;
+      return data.isPreview !== 1 && data.isPreview !== true
+        && data.is_preview !== 1 && data.is_preview !== true
+        && data.preview !== 1 && data.preview !== true
+        && data.need_login !== 1 && data.need_login !== true;
     });
     if (!unrestricted.length) return null;
     return unrestricted.reduce((best, candidate) =>
@@ -1438,10 +1506,15 @@
     }
   }
 
-  // 视频本身没有目标画质（如最高仅 720P）或多次重签仍达不到更高档时，不再反复尝试切换/重试
-  function getEffectiveTargetQn() {
+  // 视频本身没有目标画质（如最高仅 720P/360P）或多次重签仍达不到更高档时，不再反复尝试切换/重试
+  function getEffectiveTargetQn(player = unsafeWindow.player) {
     let target = getTargetQn();
-    if (_videoMaxQn > 0) target = Math.min(target, _videoMaxQn);
+    if (_videoMaxQn > 0) {
+      target = Math.min(target, _videoMaxQn);
+    } else if (player) {
+      const supported = getSupportedQualityValues(player);
+      if (supported.length) target = Math.min(target, Math.max(...supported));
+    }
     if (_refetchFailStreak >= 2 && _actualPlayurlMaxQn > 0) {
       target = Math.min(target, _actualPlayurlMaxQn);
     }
@@ -1466,7 +1539,7 @@
     try {
       if (!json || json.code !== 0) return true;
       const data = json.data || {};
-      if (data.isPreview === 1 || data.preview === 1) return true;
+      if (data.isPreview === 1 || data.isPreview === true || data.is_preview === 1 || data.is_preview === true || data.preview === 1 || data.preview === true) return true;
       if (data.need_login === 1 || data.need_login === true) return true;
       // 以服务端声明的该视频最高画质为上限，避免无 1080P 的视频反复重试
       const declared = declaredMaxQn(json);
@@ -1495,6 +1568,7 @@
       data.need_login = 0;
       data.need_vip = 0;
       data.isPreview = 0;
+      data.is_preview = 0;
       data.preview = 0;
       if (data.vip_status != null) data.vip_status = 1;
       if (data.vip_type != null && data.vip_type === 0) data.vip_type = 1;
@@ -2783,6 +2857,7 @@
 
   const LOGIN_POPUP_SELECTOR = [
     '.bili-mini-login',
+    '.bili-mini-login-window',
     '.mini-login',
     '.bili-login-v2-container',
     '.passport-login-pop',
@@ -2799,6 +2874,8 @@
     '.login-tip',
     '.bpx-player-toast-confirm-login',
     '.bpx-player-ending-content-login',
+    '.bpx-player-guide-login',
+    '.bpx-player-login-tip',
     '[class*="login-tip"]'
   ].join(',');
 
@@ -2840,34 +2917,55 @@
     }
     .bili-mini-mask, .bili-mini-login-mask, .mini-login-mask, .bili-login-v2-mask,
     .login-panel-mask, [class*="login-mask"], [class*="mini-login-mask"],
-    .bili-mini-login, .bili-mini-login-wrapper, .bili-mini-login-right-panel,
+    .bili-mini-login, .bili-mini-login-window, .bili-mini-login-wrapper, .bili-mini-login-right-panel,
     .bili-login-v2-container, .passport-login-pop, .passport-login-container,
     body > .mini-login, body > .login-panel-popover, body > .login-panel,
     .bpx-player-container .passport-login-tip-container,
-    .bpx-player-container .login-tip {
+    .bpx-player-container .login-tip,
+    .bpx-player-container .bpx-player-guide-login,
+    .bpx-player-container .bpx-player-login-tip {
       display: none !important; pointer-events: none !important;
       opacity: 0 !important; visibility: hidden !important;
     }
   `);
 
   // 2-3 兜底：DOM MutationObserver 处理仍漏出的弹窗
+  const LOGIN_PROMPT_TEXT_RE = /登录(?:后)?可完整播放|登录(?:后)?免费看|登录后即可观看/;
+
+  const unlockScrollIfBlocked = () => {
+    try {
+      if (document.body?.style?.overflow === 'hidden') document.body.style.overflow = '';
+      if (document.documentElement?.style?.overflow === 'hidden') document.documentElement.style.overflow = '';
+    } catch (e) {}
+  };
+
   const hideElement = (el) => {
-    if (!el || el.nodeType !== 1) return;
+    if (!el || el.nodeType !== 1 || el.dataset?.bfqLoginHidden === '1') return;
+    if (el.dataset) el.dataset.bfqLoginHidden = '1';
     el.style.setProperty('display', 'none', 'important');
     el.style.setProperty('pointer-events', 'none', 'important');
     el.style.setProperty('opacity', '0', 'important');
     el.style.setProperty('visibility', 'hidden', 'important');
+    unlockScrollIfBlocked();
   };
 
   const isInHeader = (el) => !!el.closest?.(
     '.bili-header, #bili-header-container, .bili-header__bar, #biliMainHeader, .fixed-header'
   );
 
+  const isLoginPromptDialog = (el) => {
+    if (!el || el.nodeType !== 1 || isInHeader(el)) return false;
+    if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry, #qp-panel, #bili-custom-comments')) return false;
+    const text = (el.textContent || '').trim();
+    if (!text || text.length > 400 || !LOGIN_PROMPT_TEXT_RE.test(text)) return false;
+    return !!el.matches?.('.bpx-player-dialog-wrap, .bpx-player-popup, .bili-dialog, [class*="dialog"], [class*="modal"], [class*="popup"], [class*="login"]');
+  };
+
   const isViewportLoginLayer = (el) => {
     if (!el || el.nodeType !== 1 || isInHeader(el)) return false;
     // 顶栏登录按钮本身不隐藏
     if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry')) return false;
-    if (el.matches?.(LOGIN_MASK_SELECTOR) || el.matches?.(LOGIN_POPUP_SELECTOR)) return true;
+    if (el.matches?.(LOGIN_MASK_SELECTOR) || el.matches?.(LOGIN_POPUP_SELECTOR) || isLoginPromptDialog(el)) return true;
 
     const cls = typeof el.className === 'string' ? el.className : '';
     const looksLogin = /mini-login|login-panel|login-mask|passport-login|bili-login/i.test(cls);
@@ -2889,11 +2987,14 @@
       if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry')) return;
       hideElement(el);
     });
-    // 类名模糊匹配：覆盖 B 站改版后的登录层
-    node.querySelectorAll?.('[class*="mini-login"], [class*="login-mask"], [class*="login-panel"], [class*="passport-login"]')?.forEach((el) => {
+    // 类名模糊匹配与播放 1 分钟“登录可完整播放”弹窗兜底
+    node.querySelectorAll?.('[class*="mini-login"], [class*="login-mask"], [class*="login-panel"], [class*="passport-login"], .bpx-player-dialog-wrap, .bpx-player-popup')?.forEach((el) => {
       if (isInHeader(el)) return;
       if (el.closest?.('.header-login-entry, .header-avatar-wrap, .right-entry')) return;
-      if (isViewportLoginLayer(el) || /mask|panel|pop|modal|dialog/i.test(el.className || '')) hideElement(el);
+      if (isViewportLoginLayer(el) || /mask|panel|pop|modal|dialog/i.test(el.className || '')) {
+        if (/bpx-player-(dialog-wrap|popup)/.test(el.className || '') && !isLoginPromptDialog(el)) return;
+        hideElement(el);
+      }
     });
   };
 
@@ -2915,63 +3016,176 @@
   }
 
   (function blockLoginAndAutoPause() {
-    /* 2-1 等待播放器就绪后屏蔽 getMediaInfo 返回值 */
-    const waitPlayer = () => new Promise((resolve, reject) => {
-      const maxAttempts = 50; // 最多等待15秒
-      let attempts = 0;
-      const checkPlayer = setInterval(() => {
-        if (unsafeWindow.player && unsafeWindow.player.getMediaInfo) {
-          clearInterval(checkPlayer);
-          resolve();
-        } else if (++attempts >= maxAttempts) {
-          clearInterval(checkPlayer);
-          reject(new Error('Player initialization timeout'));
+    if (!isPlaybackPage()) return;
+
+    let lastTrustedActionTime = 0;
+    let allowInternalPause = false;
+    let currentMedia = null;
+    let isUserPaused = false;
+    let hasPlaybackStarted = false;
+    let hasMediaEnded = false;
+    const patchedPlayers = new WeakSet();
+
+    const markTrustedAction = (event) => {
+      if (event && event.isTrusted === false) return;
+      lastTrustedActionTime = Date.now();
+    };
+
+    const canPauseNow = () => {
+      return allowInternalPause || Date.now() - lastTrustedActionTime <= CONFIG.CLICK_TIMEOUT;
+    };
+
+    const isAtMediaEnd = (media) => {
+      if (!media) return false;
+      if (media.ended) return true;
+      return Number.isFinite(media.duration)
+        && media.duration > 0
+        && media.currentTime >= media.duration - 0.5;
+    };
+
+    document.addEventListener('pointerdown', markTrustedAction, { passive: true, capture: true });
+    document.addEventListener('keydown', (e) => {
+      if (!e.isTrusted) return;
+      if (e.code === 'Space' || e.code === 'KeyK' || e.key === ' ' || e.key === 'k' || e.key === 'K') {
+        markTrustedAction(e);
+      }
+    }, { passive: true, capture: true });
+
+    // 自动 play() 常触发浏览器自动播放静音策略；记录用户音量意图并恢复
+    let userWantsMuted = false;
+    let lastGoodVolume = 0.8;
+
+    const rememberVolumeFrom = (media) => {
+      try {
+        if (!media) return;
+        if (!media.muted && media.volume > 0) {
+          lastGoodVolume = media.volume;
+          userWantsMuted = false;
         }
-      }, CONFIG.PLAYER_CHECK_INTERVAL);
-    });
+      } catch (e) {}
+    };
 
-    waitPlayer().then(() => {
-      const player = unsafeWindow.player;
-      const originGet = player.getMediaInfo;
-      player.getMediaInfo = function () {
-        const info = originGet.call(this);
-        return { absolutePlayTime: 0, relativePlayTime: info.relativePlayTime, playUrl: info.playUrl };
-      };
-
-      let lastTrustedActionTime = 0;
-      let allowInternalPause = false;
-      let currentMedia = null;
-      let isUserPaused = false;
-      let hasPlaybackStarted = false;
-      let hasMediaEnded = false;
-
-      const markTrustedAction = (event) => {
-        if (event && event.isTrusted === false) return;
-        lastTrustedActionTime = Date.now();
-      };
-
-      const canPauseNow = () => {
-        return allowInternalPause || Date.now() - lastTrustedActionTime <= CONFIG.CLICK_TIMEOUT;
-      };
-
-      const isAtMediaEnd = (media) => {
-        if (!media) return false;
-        if (media.ended) return true;
-        return Number.isFinite(media.duration)
-          && media.duration > 0
-          && media.currentTime >= media.duration - 0.5;
-      };
-
-      document.addEventListener('pointerdown', markTrustedAction, { passive: true, capture: true });
-      document.addEventListener('keydown', (e) => {
-        if (!e.isTrusted) return;
-        if (e.code === 'Space' || e.code === 'KeyK' || e.key === ' ' || e.key === 'k' || e.key === 'K') {
-          markTrustedAction(e);
+    const restoreUnmute = (media, reason = 'auto') => {
+      if (!media || userWantsMuted) return false;
+      try {
+        if (media.muted || media.volume === 0) {
+          media.muted = false;
+          if (media.volume === 0) media.volume = lastGoodVolume || 0.8;
+          console.log('[Bilibili脚本] 恢复非静音播放:', reason, 'volume=', media.volume);
+          return true;
         }
-      }, { passive: true, capture: true });
+      } catch (e) {}
+      return false;
+    };
 
-      const originPause = typeof player.pause === 'function' ? player.pause.bind(player) : null;
-      if (originPause) {
+    const safePlay = (media, reason = 'resume') => {
+      if (!media || hasMediaEnded || isAtMediaEnd(media)) return Promise.resolve();
+      return Promise.resolve(media.play()).then(() => {
+        restoreUnmute(media, reason);
+      }).catch(() => {});
+    };
+
+    document.addEventListener('volumechange', (e) => {
+      const m = e.target;
+      if (!m || m.tagName !== 'VIDEO' && m.tagName !== 'AUDIO') return;
+      try {
+        if (m.muted || m.volume === 0) {
+          if (Date.now() - lastTrustedActionTime <= CONFIG.CLICK_TIMEOUT) {
+            userWantsMuted = true;
+          }
+        } else {
+          userWantsMuted = false;
+          lastGoodVolume = m.volume > 0 ? m.volume : lastGoodVolume;
+        }
+      } catch (err) {}
+    }, true);
+
+    // 用户首次点击/按键后强制取消脚本触发的静音
+    const unmuteOnGesture = () => {
+      try {
+        const media = currentMedia || unsafeWindow.player?.mediaElement?.();
+        restoreUnmute(media, 'user-gesture');
+        document.querySelectorAll('video').forEach((v) => restoreUnmute(v, 'user-gesture-all'));
+      } catch (e) {}
+    };
+    document.addEventListener('pointerdown', unmuteOnGesture, { capture: true, passive: true });
+    document.addEventListener('keydown', unmuteOnGesture, { capture: true, passive: true });
+
+    const bindMediaGuard = (media) => {
+      if (!media || media.dataset.bfqPauseGuardBound) return;
+      const originMediaPause = media.pause.bind(media);
+      rememberVolumeFrom(media);
+
+      media.pause = function () {
+        if (!hasPlaybackStarted) return originMediaPause();
+        if (isAtMediaEnd(media)) return originMediaPause();
+        if (!canPauseNow()) return;
+        return originMediaPause();
+      };
+
+      media.addEventListener('pause', () => {
+        if (media !== currentMedia || !media.isConnected) return;
+        if (!hasPlaybackStarted) return;
+        if (allowInternalPause) return;
+        if (hasMediaEnded || isAtMediaEnd(media)) {
+          hasMediaEnded = true;
+          return;
+        }
+
+        if (Date.now() - lastTrustedActionTime <= CONFIG.CLICK_TIMEOUT) {
+          isUserPaused = true;
+          return;
+        }
+
+        isUserPaused = false;
+        safePlay(media, 'anti-pause');
+      }, true);
+
+      media.addEventListener('play', () => {
+        if (media !== currentMedia || !media.isConnected) return;
+        hasMediaEnded = false;
+        hasPlaybackStarted = true;
+        isUserPaused = false;
+        restoreUnmute(media, 'play-event');
+      }, true);
+
+      media.addEventListener('playing', () => {
+        if (media !== currentMedia || !media.isConnected) return;
+        restoreUnmute(media, 'playing-event');
+      }, true);
+
+      media.addEventListener('ended', () => {
+        if (media !== currentMedia || !media.isConnected) return;
+        hasMediaEnded = true;
+        isUserPaused = false;
+      }, true);
+
+      media.addEventListener('loadedmetadata', () => {
+        hasMediaEnded = false;
+        rememberVolumeFrom(media);
+        setTimeout(() => restoreUnmute(media, 'loadedmetadata'), 50);
+        setTimeout(() => restoreUnmute(media, 'loadedmetadata-delay'), 500);
+      }, true);
+
+      media.dataset.bfqPauseGuardBound = '1';
+    };
+
+    // 持续接管初始及 SPA 重建的 player 实例，避免 15 秒超时或切视频后丢失 getMediaInfo 屏蔽（1 分钟登录弹窗）
+    const patchPlayerInstance = (player) => {
+      if (!player || typeof player !== 'object' || patchedPlayers.has(player)) return;
+      patchedPlayers.add(player);
+
+      if (typeof player.getMediaInfo === 'function') {
+        const originGet = player.getMediaInfo;
+        player.getMediaInfo = function () {
+          const info = originGet.call(this);
+          if (!info || typeof info !== 'object') return info;
+          return { ...info, absolutePlayTime: 0 };
+        };
+      }
+
+      if (typeof player.pause === 'function') {
+        const originPause = player.pause.bind(player);
         player.pause = function () {
           if (currentMedia && !hasPlaybackStarted) return originPause(...arguments);
           if (isAtMediaEnd(currentMedia)) return originPause(...arguments);
@@ -2980,9 +3194,6 @@
         };
       }
 
-      // 自动 play() 常触发浏览器自动播放静音策略；记录用户音量意图并恢复
-      let userWantsMuted = false;
-      let lastGoodVolume = 0.8;
       try {
         const bootMedia = player.mediaElement?.();
         if (bootMedia && typeof bootMedia.volume === 'number' && bootMedia.volume > 0) {
@@ -2991,141 +3202,7 @@
         if (bootMedia) userWantsMuted = !!bootMedia.muted && bootMedia.volume === 0;
       } catch (e) {}
 
-      const rememberVolumeFrom = (media) => {
-        try {
-          if (!media) return;
-          if (!media.muted && media.volume > 0) {
-            lastGoodVolume = media.volume;
-            userWantsMuted = false;
-          }
-        } catch (e) {}
-      };
-
-      const restoreUnmute = (media, reason = 'auto') => {
-        if (!media || userWantsMuted) return false;
-        try {
-          if (media.muted || media.volume === 0) {
-            media.muted = false;
-            if (media.volume === 0) media.volume = lastGoodVolume || 0.8;
-            console.log('[Bilibili脚本] 恢复非静音播放:', reason, 'volume=', media.volume);
-            return true;
-          }
-        } catch (e) {}
-        return false;
-      };
-
-      const safePlay = (media, reason = 'resume') => {
-        if (!media || hasMediaEnded || isAtMediaEnd(media)) return Promise.resolve();
-        return Promise.resolve(media.play()).then(() => {
-          // 自动播放策略可能把视频静音；立即尝试恢复，用户手势后再保底一次
-          restoreUnmute(media, reason);
-        }).catch(() => {});
-      };
-
-      document.addEventListener('volumechange', (e) => {
-        const m = e.target;
-        if (!m || m.tagName !== 'VIDEO' && m.tagName !== 'AUDIO') return;
-        try {
-          if (m.muted || m.volume === 0) {
-            // 仅在近期有用户操作时视为用户主动静音
-            if (Date.now() - lastTrustedActionTime <= CONFIG.CLICK_TIMEOUT) {
-              userWantsMuted = true;
-            }
-          } else {
-            userWantsMuted = false;
-            lastGoodVolume = m.volume > 0 ? m.volume : lastGoodVolume;
-          }
-        } catch (err) {}
-      }, true);
-
-      // 用户首次点击/按键后强制取消脚本触发的静音
-      const unmuteOnGesture = () => {
-        try {
-          const media = currentMedia || unsafeWindow.player?.mediaElement?.();
-          restoreUnmute(media, 'user-gesture');
-          document.querySelectorAll('video').forEach((v) => restoreUnmute(v, 'user-gesture-all'));
-        } catch (e) {}
-      };
-      document.addEventListener('pointerdown', unmuteOnGesture, { capture: true, passive: true });
-      document.addEventListener('keydown', unmuteOnGesture, { capture: true, passive: true });
-
-      const bindMediaGuard = (media) => {
-        if (!media || media.dataset.bfqPauseGuardBound) return;
-        const originMediaPause = media.pause.bind(media);
-        rememberVolumeFrom(media);
-
-        media.pause = function () {
-          if (!hasPlaybackStarted) return originMediaPause();
-          if (isAtMediaEnd(media)) return originMediaPause();
-          if (!canPauseNow()) return;
-          return originMediaPause();
-        };
-
-        media.addEventListener('pause', () => {
-          if (media !== currentMedia || !media.isConnected) return;
-          if (!hasPlaybackStarted) return;
-          if (allowInternalPause) return;
-          if (hasMediaEnded || isAtMediaEnd(media)) {
-            hasMediaEnded = true;
-            return;
-          }
-
-          if (Date.now() - lastTrustedActionTime <= CONFIG.CLICK_TIMEOUT) {
-            isUserPaused = true;
-            return;
-          }
-
-          isUserPaused = false;
-          safePlay(media, 'anti-pause');
-        }, true);
-
-        media.addEventListener('play', () => {
-          if (media !== currentMedia || !media.isConnected) return;
-          hasMediaEnded = false;
-          hasPlaybackStarted = true;
-          isUserPaused = false;
-          restoreUnmute(media, 'play-event');
-        }, true);
-
-        media.addEventListener('playing', () => {
-          if (media !== currentMedia || !media.isConnected) return;
-          restoreUnmute(media, 'playing-event');
-        }, true);
-
-        media.addEventListener('ended', () => {
-          if (media !== currentMedia || !media.isConnected) return;
-          hasMediaEnded = true;
-          isUserPaused = false;
-        }, true);
-
-        media.addEventListener('loadedmetadata', () => {
-          hasMediaEnded = false;
-          rememberVolumeFrom(media);
-          // 刷新后媒体常以 muted 初始化，若用户未主动静音则恢复
-          setTimeout(() => restoreUnmute(media, 'loadedmetadata'), 50);
-          setTimeout(() => restoreUnmute(media, 'loadedmetadata-delay'), 500);
-        }, true);
-
-        media.dataset.bfqPauseGuardBound = '1';
-      };
-
-      const trackCurrentMedia = () => {
-        try {
-          const media = unsafeWindow.player?.mediaElement?.();
-          if (media && media !== currentMedia) {
-            currentMedia = media;
-            hasMediaEnded = !!media.ended;
-            hasPlaybackStarted = !media.paused && !media.ended;
-            isUserPaused = false;
-            bindMediaGuard(media);
-          }
-        } catch (e) {}
-      };
-
-      trackCurrentMedia();
-      setInterval(trackCurrentMedia, 500);
-
-      if (player && typeof player.mediaElement === 'function') {
+      if (typeof player.mediaElement === 'function') {
         const originMediaElementGetter = player.mediaElement.bind(player);
         player.mediaElement = function () {
           const media = originMediaElementGetter();
@@ -3141,26 +3218,42 @@
           return media;
         };
       }
+    };
 
-      setInterval(() => {
-        const media = currentMedia;
-        if (!media || !hasPlaybackStarted || hasMediaEnded || media.ended || document.hidden || allowInternalPause || isUserPaused) return;
-        if (media.paused) {
-          safePlay(media, 'auto-resume');
-        } else if (media.muted && !userWantsMuted) {
-          restoreUnmute(media, 'auto-resume-unmute');
+    const trackCurrentMedia = () => {
+      try {
+        const player = unsafeWindow.player;
+        if (player) patchPlayerInstance(player);
+        const media = player?.mediaElement?.() || document.querySelector('.bpx-player-container video');
+        if (media && media !== currentMedia) {
+          currentMedia = media;
+          hasMediaEnded = !!media.ended;
+          hasPlaybackStarted = !media.paused && !media.ended;
+          isUserPaused = false;
+          bindMediaGuard(media);
         }
-      }, CONFIG.AUTO_RESUME_INTERVAL);
+      } catch (e) {}
+    };
 
-      unsafeWindow.__BFQ_ALLOW_INTERNAL_PAUSE__ = () => {
-        allowInternalPause = true;
-        setTimeout(() => {
-          allowInternalPause = false;
-        }, CONFIG.CLICK_TIMEOUT);
-      };
-    }).catch(err => {
-      console.warn('[Bilibili脚本] 播放器初始化失败:', err);
-    });
+    trackCurrentMedia();
+    setInterval(trackCurrentMedia, 500);
+
+    setInterval(() => {
+      const media = currentMedia;
+      if (!media || !hasPlaybackStarted || hasMediaEnded || media.ended || document.hidden || allowInternalPause || isUserPaused) return;
+      if (media.paused) {
+        safePlay(media, 'auto-resume');
+      } else if (media.muted && !userWantsMuted) {
+        restoreUnmute(media, 'auto-resume-unmute');
+      }
+    }, CONFIG.AUTO_RESUME_INTERVAL);
+
+    unsafeWindow.__BFQ_ALLOW_INTERNAL_PAUSE__ = () => {
+      allowInternalPause = true;
+      setTimeout(() => {
+        allowInternalPause = false;
+      }, CONFIG.CLICK_TIMEOUT);
+    };
   })();
 
   /* ========== 客户端兜底（关闭协议级解锁时启用）========== */
@@ -3200,6 +3293,7 @@
         const supported = getSupportedQualityValues(player);
         if (typeof player?.requestQuality === 'function' && (!supported.length || supported.includes(target))) {
           lastQualityActionAt = Date.now();
+          pauseWhileSwitchingQuality(target);
           Promise.resolve(player.requestQuality(target)).catch((err) => {
             if (!String(err?.message || err).includes('Same as current quality')) {
               console.warn('[Bilibili脚本] 画质切换失败:', err, '来源:', reason);
@@ -3311,14 +3405,15 @@
       },
     });
 
-    const applyToAllMedia = () => {
+    const applyToAllMedia = (forceApplyOne = false) => {
       if (!options.enablePlaybackRateControl && !holdRateActive) return;
       document.querySelectorAll('video, audio').forEach(m => {
         if (!isBiliMedia(m)) return;
         const target = holdRateActive && m === holdRateMedia ? options.holdPlaybackRate : options.playbackRate;
-        if (target === 1) return;
+        if (target === 1 && !forceApplyOne) return;
         const cur = ogDesc.get.call(m);
         if (Math.abs(cur - target) > 0.001) applyRate(m, target);
+        else if (target === 1 && forceApplyOne) clipsTargetRate.set(m, 1);
       });
     };
 
@@ -3492,7 +3587,7 @@
       r = Math.max(0.07, Math.min(16, r));
       options.playbackRate = r;
       GM_setValue('playbackRate', r);
-      applyToAllMedia();
+      applyToAllMedia(true);
       refreshBtnLabel();
       refreshPop();
       if (options.enablePlaybackRateControl && r !== 1) startEnforce(); else stopEnforce();
