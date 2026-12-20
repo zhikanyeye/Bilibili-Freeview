@@ -4,19 +4,25 @@
 
 **高画质、完整只读评论与播放器增强，一份脚本集中解决。**
 
-[![Version](https://img.shields.io/badge/version-6.0.1-10b981?style=for-the-badge)](#更新日志)
+[![Version](https://img.shields.io/badge/version-6.0.2-10b981?style=for-the-badge)](#更新日志)
 [![License](https://img.shields.io/badge/license-GPL--3.0-2563eb?style=for-the-badge)](https://www.gnu.org/licenses/gpl-3.0)
 [![Greasy Fork](https://img.shields.io/badge/Greasy%20Fork-安装-f97316?style=for-the-badge)](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B)
-[![jsDelivr](https://img.shields.io/badge/jsDelivr-v6.0.1-10b981?style=for-the-badge)](#安装)
+[![jsDelivr](https://img.shields.io/badge/jsDelivr-v6.0.2-10b981?style=for-the-badge)](#安装)
+[![Hire Me](https://img.shields.io/badge/🙋‍♂️%20作者求职中-cv.iamln.cyou-ec4899?style=for-the-badge)](https://cv.iamln.cyou)
 
 在未登录状态下解锁视频画质与只读评论，并提供倍速、前进后退、长按临时加速、自动暂停防护和直播分区加载兜底。登录后继续保留通用播放器控制。
 
-[安装脚本](#安装) · [快速使用](#快速使用) · [设置说明](#设置说明) · [支持页面](#页面与登录状态) · [更新日志](#更新日志) · [问题反馈](#反馈与支持)
+[🔥 作者求职自荐](https://cv.iamln.cyou) · [安装脚本](#安装) · [快速使用](#快速使用) · [设置说明](#设置说明) · [支持页面](#页面与登录状态) · [更新日志](#更新日志) · [问题反馈](#反馈与支持)
 
 </div>
 
+> [!IMPORTANT]
+> ### 🙋‍♂️ 作者应届毕业求职中 · 期待工作机会与内推！
+> 你好！我是本项目的独立开发者，目前面临毕业求职，专门制作了个人在线简历与作品集网站 👉 **[https://cv.iamln.cyou](https://cv.iamln.cyou)**  
+> 如果你觉得这个项目做得还不错，或者贵司/团队正在招募踏实肯干、擅长前端逆向工程与全栈落地的新人，非常渴望您能点开 **[cv.iamln.cyou](https://cv.iamln.cyou)** 看一眼我的简历，任何工作机会、面试邀请或内推指点都感激不尽！🙏
+
 > [!TIP]
-> 当前正式版本为 `6.0.1`，已发布到 GitHub 与 jsDelivr；Greasy Fork 的版本以其页面显示为准。
+> 当前正式版本为 `6.0.2`，已发布到 GitHub 与 jsDelivr；Greasy Fork 的版本以其页面显示为准。
 
 ## 主要功能
 
@@ -35,13 +41,13 @@
 | 渠道 | 安装地址 | 说明 |
 |---|---|---|
 | Greasy Fork | [安装稳定发布版](https://greasyfork.org/zh-CN/scripts/542804-bilibili-%E6%9C%AA%E7%99%BB%E5%BD%95%E8%87%AA%E7%94%B1%E7%9C%8B) | 使用平台更新机制 |
-| jsDelivr | [安装 v6.0.1](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v6.0.1/bilibili-freeview.js) | 固定到版本标签 `v6.0.1` |
+| jsDelivr | [安装 v6.0.2](https://cdn.jsdelivr.net/gh/zhikanyeye/Bilibili-Freeview@v6.0.2/bilibili-freeview.js) | 固定到版本标签 `v6.0.2` |
 | GitHub | [查看源码](https://github.com/zhikanyeye/Bilibili-Freeview) | 查看代码、提交记录与 Issues |
 
 安装后打开支持的 B 站页面即可运行。画质、评论、直播和防登录功能建议在未登录窗口中测试。
 
 > [!IMPORTANT]
-> jsDelivr 地址固定到版本标签 `v6.0.1`，可避免分支后续变化影响当前安装内容。
+> jsDelivr 地址固定到版本标签 `v6.0.2`，可避免分支后续变化影响当前安装内容。
 
 ## 快速使用
 
@@ -161,6 +167,12 @@
 ## 更新日志
 
 以下内容记录各版本当时的行为。当前功能、入口和限制以前文说明为准。
+
+### v6.0.2 (2026-12-20)
+
+- 修复从 B 站热门页点击视频标题跳转（不带末尾斜杠 `/video/BVxxx`）后因路由 `replaceState` 补全斜杠被误判为切视频导致无法播放的问题。
+- 修复视频开播 3～5 秒追加 `?vd_source=...` 追踪参数或媒体元数据事件重复触发主动重签导致的画面卡顿、跳帧问题。
+- 集中加固多模块竞态与边界安全性：番剧 `nanoPlayer` 异步 1080P 升级后回写 `prefetch.playUrl`、直播分区同步 XHR 原路放行、收紧试用定时器时间窗与自有属性校验、精确匹配 `/x/web-interface/nav` 与 `nav/stat`、全时长番剧嫁接校验、可重放 Response `bodyUsed` 一致性及后台标签页暂停 SPA 轮询。
 
 ### v6.0.1 (2026-12-14)
 
@@ -285,6 +297,14 @@
 - [bilibili-api-collect-mirror](https://github.com/alittlehuaji/bilibili-api-collect-mirror/blob/master/docs/opus/rich_text_nodes.md)（Opus 富文本图片、表情和投票节点字段参考）
 - [EchoWatch-public](https://github.com/X-tong2568/EchoWatch-public/blob/main/bili-api-guide.md)（评论富文本与投票标题/跳转字段参考）
 - [bili-note API notes](https://github.com/Rimagination/bili-note/blob/main/references/bilibili-api-notes.md)（动态详情与评论目标字段参考）
+
+## 🙋‍♂️ 关于作者与求职自荐
+
+本项目由我独立开发并长期维护。目前正值毕业求职季，求职不易，我搭建了个人在线简历与项目主页：
+
+- 🌐 **个人在线简历 / 求职主页**：**[https://cv.iamln.cyou](https://cv.iamln.cyou)**
+
+如果您所在的团队有合适的前端 / 全栈 / 工具研发岗位，或愿意帮忙内推、交流指点，欢迎随时通过 **[cv.iamln.cyou](https://cv.iamln.cyou)** 联系我，万分感谢！
 
 ## 反馈与支持
 

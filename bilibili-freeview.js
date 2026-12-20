@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili - 未登录自由看
 // @namespace    https://bilibili.com/
-// @version      6.0.1
+// @version      6.0.2
 // @description  B站观看增强：高清画质、完整只读评论、倍速、前进后退、防自动暂停和直播分区连续加载。
 // @license      GPL-3.0
 // @author       zhikanyeye
@@ -279,6 +279,7 @@
   let _dropWatchCapQn = 0;
   let _dropWatchLastCur = 0;
   let _dropWatchStuckStreak = 0;
+  let _dropWatchFirstStuckAt = 0;
   let _manualQualityChoice = 0;
   let _playinfoWriteAllow = false;
   let _playinfoKey = ''; // aid_cid，避免 SPA 切视频串流
@@ -291,6 +292,7 @@
     _dropWatchCapQn = 0;
     _dropWatchLastCur = 0;
     _dropWatchStuckStreak = 0;
+    _dropWatchFirstStuckAt = 0;
     _manualQualityChoice = 0;
   }
 
@@ -325,6 +327,7 @@
         _manualQualityChoice = chosen;
         _dropWatchLastCur = 0;
         _dropWatchStuckStreak = 0;
+        _dropWatchFirstStuckAt = 0;
         if (chosen === 0 || chosen > _dropWatchCapQn) _dropWatchCapQn = 0;
       } catch (err) {}
     }, true);
@@ -404,6 +407,9 @@
       const urlBangumiId = getUrlBangumiId();
       if (urlBangumiId) return `${urlBangumiId}_${cid}`;
       const urlBvid = getUrlBvid();
+      if (urlBvid && bvid && bvid.toUpperCase() !== urlBvid.toUpperCase()) {
+        return `${urlBvid}_`;
+      }
       if (aid || bvid || urlBvid || cid) return `${urlBvid || bvid || aid}_${cid}`;
     } catch (e) {}
     try {
@@ -413,6 +419,31 @@
       return bv ? `${bv}_` : location.pathname;
     } catch (e) {
       return location.pathname;
+    }
+  }
+
+  // 提取规范化播放媒体标识：忽略热门页标题跳转后的末尾斜杠补全（/video/BVxxx -> /video/BVxxx/）及播放 3~5 秒追加的 vd_source/spm_id_from 等追踪参数
+  function getCanonicalPlaybackUrlKey(rawHref = location.href) {
+    try {
+      const u = new URL(rawHref, location.href);
+      const cleanPath = (u.pathname
+        .replace(/\/+$/, '')
+        .replace(/^\/zh-Hans(?=\/|$)/i, '')
+        .replace(/^\/s(?=\/video\/)/i, '') || '/');
+      const bvid = (cleanPath.match(/\/(BV[\w]+)/i)?.[1] || u.searchParams.get('bvid') || '').toUpperCase();
+      const avid = (cleanPath.match(/\/(av\d+)/i)?.[1]
+        || (u.searchParams.get('aid') ? `av${u.searchParams.get('aid')}` : '')
+        || (u.searchParams.get('avid') ? `av${u.searchParams.get('avid')}` : '')).toLowerCase();
+      const pgcId = (cleanPath.match(/\/bangumi\/play\/((?:ep|ss)\d+)/i)?.[1]
+        || (u.searchParams.get('ep_id') ? `ep${u.searchParams.get('ep_id')}` : '')
+        || (u.searchParams.get('season_id') ? `ss${u.searchParams.get('season_id')}` : '')).toLowerCase();
+      const oid = u.searchParams.get('oid') || '';
+      const qCid = u.searchParams.get('cid') || '';
+      const page = String(Math.max(1, Number(u.searchParams.get('p') || 1)));
+      const mediaToken = bvid || pgcId || avid || cleanPath.toLowerCase();
+      return `${mediaToken}|p=${page}|oid=${oid}|cid=${qCid}`;
+    } catch (e) {
+      return String(rawHref || '');
     }
   }
 
@@ -822,11 +853,14 @@
     } catch (e) {}
   }
 
-  // 首次进入页面时 __INITIAL_STATE__ 滞后，BVxxx_ -> BVxxx_cid 属于同视频补齐 cid，不是 SPA 切视频
+  // 首次进入页面时 __INITIAL_STATE__ 滞后，BVxxx_ -> BVxxx_cid 或路径占位 -> media_cid 属于同视频补齐 cid，不是 SPA 切视频
   function isSameVideoInitialHydration(prevKey, nextKey) {
     if (!prevKey || !nextKey || prevKey === nextKey) return false;
-    const prevParts = String(prevKey).split('_');
-    const nextParts = String(nextKey).split('_');
+    const prevStr = String(prevKey);
+    const nextStr = String(nextKey);
+    if (prevStr.startsWith('/') && /^[^/]+_[^_]+$/.test(nextStr)) return true;
+    const prevParts = prevStr.split('_');
+    const nextParts = nextStr.split('_');
     if (prevParts.length !== 2 || nextParts.length !== 2) return false;
     return !!prevParts[0]
       && prevParts[0].toUpperCase() === nextParts[0].toUpperCase()
@@ -884,53 +918,68 @@
     console.log('[Bilibili脚本] 视频切换，清理 playinfo 并强制目标画质:', reason, getCurrentVideoKey());
   }
 
-  // SPA 切视频：history + pathname + aid/cid 三保险
+  // SPA 切视频：按规范化媒体标识 + aid/cid 判断，忽略末尾斜杠补全与 vd_source 追踪参数写入
   function installSpaPlayinfoReset() {
     let lastVideoKey = getCurrentVideoKey();
-    let lastPath = location.pathname;
-    let lastHref = location.href;
+    let lastCanonicalUrlKey = getCanonicalPlaybackUrlKey(location.href);
+    let pollTimer = null;
+
+    const stopPoll = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
 
     const triggerSwitch = (reason) => {
+      if (!isPlaybackPage()) {
+        stopPoll();
+        return;
+      }
+      startPoll();
       const key = getCurrentVideoKey();
-      const path = location.pathname;
-      const href = location.href;
-      // path/href 变了，或 aid/cid 变了，都算切片
-      const pathChanged = path !== lastPath || href !== lastHref;
-      const keyChanged = key && key !== lastVideoKey;
-      if (!pathChanged && !keyChanged) return;
-      if (!pathChanged && isSameVideoInitialHydration(lastVideoKey, key)) {
+      const canonicalUrlKey = getCanonicalPlaybackUrlKey(location.href);
+      const urlMediaChanged = canonicalUrlKey !== lastCanonicalUrlKey;
+      const keyChanged = Boolean(key && lastVideoKey && key !== lastVideoKey);
+      if (!urlMediaChanged && !keyChanged) {
+        if (key && !lastVideoKey) lastVideoKey = key;
+        return;
+      }
+      if (!urlMediaChanged && isSameVideoInitialHydration(lastVideoKey, key)) {
         lastVideoKey = key;
         return;
       }
-      lastPath = path;
-      lastHref = href;
-      lastVideoKey = key || lastVideoKey;
+      const prevVideoKey = lastVideoKey;
+      lastCanonicalUrlKey = canonicalUrlKey;
+      if (urlMediaChanged && key && key === prevVideoKey) {
+        const prefix = String(key).split('_')[0];
+        lastVideoKey = prefix ? `${prefix}_` : '';
+      } else if (key) {
+        lastVideoKey = key;
+      }
       resetPlayinfoForNewVideo(reason);
+    };
+
+    const startPoll = () => {
+      if (pollTimer || document.hidden || !isPlaybackPage()) return;
+      pollTimer = setInterval(() => {
+        try {
+          if (document.hidden || !isPlaybackPage()) {
+            stopPoll();
+            return;
+          }
+          triggerSwitch('poll-watch');
+        } catch (e) {}
+      }, 400);
     };
 
     const wrapHistory = (type) => {
       const origin = history[type];
       if (typeof origin !== 'function' || origin.__bfqPatched) return;
       const wrapped = function (...args) {
-        const beforePath = location.pathname;
-        const beforeKey = getCurrentVideoKey();
         const ret = origin.apply(this, args);
-        // URL 可能已变，state 延迟；立即清缓存并调度重签
         setTimeout(() => {
-          const afterPath = location.pathname;
-          const afterKey = getCurrentVideoKey();
-          const pathChanged = afterPath !== beforePath;
-          const keyChanged = afterKey && afterKey !== beforeKey;
-          if (!pathChanged && isSameVideoInitialHydration(beforeKey, afterKey)) {
-            lastVideoKey = afterKey;
-            return;
-          }
-          if (pathChanged || keyChanged) {
-            lastPath = afterPath;
-            lastHref = location.href;
-            lastVideoKey = afterKey || beforeKey;
-            resetPlayinfoForNewVideo(type);
-          }
+          try { triggerSwitch(type); } catch (e) {}
         }, 0);
         return ret;
       };
@@ -942,15 +991,14 @@
       wrapHistory('pushState');
       wrapHistory('replaceState');
       window.addEventListener('popstate', () => triggerSwitch('popstate'));
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) stopPoll();
+        else startPoll();
+      });
     } catch (e) {}
 
-    // pathname / aid / cid 轮询（推荐栏点视频有时不触发完整 history 语义）
-    setInterval(() => {
-      try {
-        if (!isPlaybackPage()) return;
-        triggerSwitch('poll-watch');
-      } catch (e) {}
-    }, 400);
+    // 规范化媒体标识 / aid / cid 轮询（仅在播放页可见时运行）
+    startPoll();
   }
 
   // 协议级开启时也装：试用按钮点击 + 画质掉落监听 + SPA 切视频检测
@@ -979,17 +1027,21 @@
           if (!stuckLow) {
             _dropWatchLastCur = cur;
             _dropWatchStuckStreak = 0;
+            _dropWatchFirstStuckAt = 0;
             return;
           }
 
-          // 若连续切换后画质仍停留在同一低档（如番剧/低清源无更高可播流），自动封顶至当前最高档并停止重试
+          // 若连续切换且经过足够时间窗后画质仍停留在同一低档（如番剧/低清源无更高可播流），自动封顶至当前最高档并停止重试
+          const now = Date.now();
           if (_dropWatchLastCur === cur) {
             _dropWatchStuckStreak += 1;
+            if (!_dropWatchFirstStuckAt) _dropWatchFirstStuckAt = now;
           } else {
             _dropWatchLastCur = cur;
             _dropWatchStuckStreak = 1;
+            _dropWatchFirstStuckAt = now;
           }
-          if (_dropWatchStuckStreak >= 3) {
+          if (_dropWatchStuckStreak >= 4 && now - _dropWatchFirstStuckAt >= 8000) {
             _dropWatchCapQn = cur;
             return;
           }
@@ -1033,30 +1085,40 @@
       else document.addEventListener('DOMContentLoaded', observeTrialButton, { once: true });
     }
 
-    // 播放器就绪后立即拔高 + 掉落监听
+    // 播放器就绪后按需拔高 + 掉落监听（已达目标档时不重复触发切档）
     const waitPlayer = setInterval(() => {
       const player = unsafeWindow.player;
       if (player && (player.requestQuality || player.setQuality)) {
         clearInterval(waitPlayer);
         patchPlayerProfileQuality();
-        scheduleForceQuality(10, 600);
+        const cur = getCurrentPlayerQuality(player);
+        if (cur == null || cur < getEffectiveTargetQn(player)) {
+          scheduleForceQuality(4, 500);
+        }
         startDropWatcher();
       }
     }, 300);
     setTimeout(() => clearInterval(waitPlayer), 30000);
 
-    // 媒体元数据加载完成后检查画质；不在 play 事件里强行切档/重签，避免火狐一播放就立即暂停
+    // 媒体元数据加载完成后检查画质；同一媒体源去重，且已拿到高画质流时绝不在开播 3~5 秒二次主动重签刷缓冲
     const bindMediaQualityHook = () => {
       try {
         const media = unsafeWindow.player?.mediaElement?.();
         if (!media || media.dataset.bfqQualityHook) return;
         media.dataset.bfqQualityHook = '1';
+        let lastCheckedSrc = '';
         const reforce = () => {
+          const srcKey = `${_videoGeneration}:${media.currentSrc || media.src || ''}`;
+          if (srcKey && srcKey === lastCheckedSrc) return;
+          lastCheckedSrc = srcKey;
           const target = getEffectiveTargetQn();
           const cur = getCurrentPlayerQuality(unsafeWindow.player);
           if (cur != null && cur >= target) return;
           scheduleForceQuality(3, 500);
-          if (!PAGE_RE.bangumi.test(location.href) && options.enableProtocolUnlock && _refetchFailStreak < 2) {
+          if (!PAGE_RE.bangumi.test(location.href)
+            && options.enableProtocolUnlock
+            && _actualPlayurlMaxQn < target
+            && _refetchFailStreak < 2) {
             if (cur != null && cur < target && Date.now() - lastRefetchAt > 5000) {
               lastRefetchAt = Date.now();
               proactiveRefetchPlayurl('media-event');
@@ -1560,7 +1622,10 @@
 
     const pgcLen = Number(pgcData.timelength || (pgcData.dash?.duration ? pgcData.dash.duration * 1000 : 0) || 0);
     const ugcLen = Number(ugcData.timelength || (ugcData.dash?.duration ? ugcData.dash.duration * 1000 : 0) || 0);
-    if (pgcLen > 90000 && ugcLen > 0 && ugcLen < pgcLen * 0.85) return false;
+    if (pgcLen > 0 && (ugcLen === 0 || ugcLen < pgcLen * 0.85)) {
+      console.warn('[Bilibili脚本] 番剧 UGC 流时长不匹配或缺失，放弃嫁接:', { pgcLen, ugcLen });
+      return false;
+    }
 
     const normalizeTrack = (t) => {
       if (!t || typeof t !== 'object') return t;
@@ -1649,6 +1714,9 @@
               arc: payload?.result?.arc || payload?.data?.arc || arc
             });
             if (upgraded) normalizePlayurlQuality(payload);
+            if (config.prefetch && typeof config.prefetch === 'object') {
+              config.prefetch.playUrl = payload;
+            }
             const reqKey = `${getUrlBangumiId() || (epId ? `ep${epId}` : '')}_${(payload?.result?.arc || arc)?.cid || ''}`;
             recordPlayurlQualityCaps(payload, true, true);
             if (reqKey && reqKey !== '_') _playinfoKey = reqKey;
@@ -1734,6 +1802,7 @@
       _dropWatchCapQn = 0;
       _dropWatchLastCur = 0;
       _dropWatchStuckStreak = 0;
+      _dropWatchFirstStuckAt = 0;
     }
     if (effectiveDeclared > 0) {
       _videoMaxQn = isNewKey ? effectiveDeclared : Math.max(_videoMaxQn, effectiveDeclared);
@@ -2011,7 +2080,10 @@
     });
 
     const res = new Response(makeBodyStream(), { status, statusText, headers });
-    // 覆盖一次性消费方法，始终可重复读
+    // 覆盖一次性消费方法与 bodyUsed，始终可重复读
+    try {
+      Object.defineProperty(res, 'bodyUsed', { get: () => false, configurable: true });
+    } catch (e) {}
     res.text = async () => text;
     res.json = async () => JSON.parse(text);
     res.arrayBuffer = async () => {
@@ -2430,9 +2502,11 @@
     return text;
   }
 
+  const NAV_EXACT_RE = /\/x\/web-interface\/nav(?:[?#]|$)/;
   function isGuestResponseRewriteUrl(rawUrl) {
     if (!rawUrl) return false;
-    return rawUrl.includes('/x/web-interface/nav')
+    return NAV_EXACT_RE.test(rawUrl)
+      || rawUrl.includes('/x/web-interface/nav/stat')
       || (!options.enableProtocolUnlock && isPlayerV2Url(rawUrl))
       || rawUrl.includes('/x/msgfeed/unread')
       || rawUrl.includes('/x/web-interface/history/cursor')
@@ -2947,7 +3021,7 @@
 
     XHR.prototype.open = function(method, url, async = true) {
       const fallback = getLiveAreaFallbackUrl(url);
-      if (!fallback) return originOpen.apply(this, arguments);
+      if (!fallback || async === false) return originOpen.apply(this, arguments);
 
       originOpen.apply(this, arguments);
 
@@ -2956,7 +3030,7 @@
         method,
         url: String(url),
         fallback,
-        async: async !== false,
+        async: true,
         headers: {},
         readyState: 1,
         status: 0,
@@ -2979,7 +3053,7 @@
 
     XHR.prototype.send = function(body) {
       const state = fakeStates.get(this);
-      if (!state?.matched) return originSend.apply(this, arguments);
+      if (!state?.matched || state.async === false) return originSend.apply(this, arguments);
 
       emit(this, 'loadstart');
       setReadyState(this, state, 2);
@@ -3618,7 +3692,8 @@
             };
           } else if (prop === 'endTrial') {
             const rawFn = String(desc?.value || desc?.get || '');
-            const isPlayerTrialProto = ('startTrialHq' in obj) || ('isViewToday' in obj) || ('isVideoAble' in obj)
+            const hasOwn = (k) => Object.prototype.hasOwnProperty.call(obj, k);
+            const isPlayerTrialProto = hasOwn('startTrialHq') || hasOwn('isViewToday') || hasOwn('isVideoAble')
               || /isTrialQuality|thirtyseconds_end|hdPreviewEnded|hasTrialed/.test(rawFn);
             if (isPlayerTrialProto) {
               const noopEndTrial = function () {};
@@ -3634,7 +3709,7 @@
     patchTrialFlags(Object);
     if (unsafeWindow.Object && unsafeWindow.Object !== Object) patchTrialFlags(unsafeWindow.Object);
 
-    // 精准延长播放器 30 秒试用结束倒计时（仅匹配 endTrial 或点击试用按钮后 10 秒内的 30000ms 定时器，不干扰心跳与进度上报）
+    // 精准延长播放器 30 秒试用结束倒计时（仅匹配 endTrial 或点击试用按钮后 3 秒内的 30000ms 定时器，不干扰心跳与进度上报）
     let lastTrialClickAt = 0;
     let hasEnteredTrial = false;
     const isTrialEndTimeout = (fn, delayNum) => {
@@ -3643,7 +3718,7 @@
       if (fnName === 'endTrial' || fnName === 'bound endTrial') return true;
       const fnText = typeof fn === 'function' ? String(fn) : String(fn || '');
       if (/isTrialQuality|thirtyseconds_end|hdPreviewEnded|高清试看已结束|hasTrialed/.test(fnText)) return true;
-      return lastTrialClickAt > 0 && Date.now() - lastTrialClickAt <= 10000;
+      return lastTrialClickAt > 0 && Date.now() - lastTrialClickAt <= 3000;
     };
 
     try {
@@ -3771,6 +3846,8 @@
   /* 倍速控制模块（参考 polywock/globalSpeed 的 GhostMode：原型级 playbackRate setter 拦截 + 校验回写，强制绕过站点自定义 setter）
      MIT License, Copyright (c) polywock — 仅借鉴核心兼容机制，缩窄到 B 站 media 元素 */
   function installPlaybackRateController() {
+    if (unsafeWindow.__bfqRateControllerInstalled) return;
+    unsafeWindow.__bfqRateControllerInstalled = true;
     const isVideoPage = isPlaybackPage();
     const isLivePage = PAGE_RE.live.test(location.href);
 
@@ -4554,6 +4631,7 @@
             _dropWatchCapQn = 0;
             _dropWatchLastCur = 0;
             _dropWatchStuckStreak = 0;
+            _dropWatchFirstStuckAt = 0;
             GM_setValue(key, value);
           }
         };
